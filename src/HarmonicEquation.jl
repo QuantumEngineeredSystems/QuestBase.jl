@@ -18,6 +18,15 @@ equations of the higher moments of `a`. It has no
 columns when the equations were not derived with this force, and it follows the equations
 through [`rearrange!`](@ref) and [`substitute_all`](@ref).
 
+Each natural variable is given by the harmonic variables through `ansatz`, as its Fourier
+series in the fast time. This is the harmonic ansatz itself, unless the harmonic variables
+are averaged ones, such as those of Krylov-Bogoliubov equations beyond first order. For the
+complex average `⟨a⟩ = (aᵣ + i aᵢ) e^{-iωt}` of mean-field equations, the cosine and sine
+coefficients are `aᵣ` and `aᵢ`. A force on the natural equations can enter the ansatz
+directly, as through the near-identity transformation of Krylov-Bogoliubov equations. Its
+response is `ansatz_forcing`: entry `[i, j]` of a natural variable is the derivative of its
+harmonic `ansatz[x][i]` by the force of the column `j` of `forcing`.
+
 # Fields
 $(TYPEDFIELDS)
 """
@@ -32,6 +41,10 @@ mutable struct HarmonicEquation{T}
     jacobian::Matrix{Num}
     "The response of the equations to a force on the natural equations, see above."
     forcing::Matrix{Num}
+    "Each natural variable by its harmonics, in terms of the harmonic variables, see above."
+    ansatz::Dict{Num,Vector{FourierComponent}}
+    "The response of the ansatz to a force on the natural equations, see above."
+    ansatz_forcing::Dict{Num,Matrix{FourierComponent}}
     "The system of equations of motion the harmonic equations were derived from."
     source_equations::T
 
@@ -47,6 +60,8 @@ mutable struct HarmonicEquation{T}
                 Num[],
                 dummy_symbolic_Jacobian(length(variables)),
                 zeros(Num, length(equations), 0),
+                harmonic_ansatz(variables),
+                unforced_ansatz(harmonic_ansatz(variables), 0),
                 nat_eq,
             );
             x.parameters=harmonic_parameters(x);
@@ -65,6 +80,8 @@ mutable struct HarmonicEquation{T}
             parameters,
             dummy_symbolic_Jacobian(length(variables)),
             zeros(Num, length(equations), 0),
+            harmonic_ansatz(variables),
+            unforced_ansatz(harmonic_ansatz(variables), 0),
             source_equations,
         )
     end
@@ -74,10 +91,61 @@ mutable struct HarmonicEquation{T}
         parameters::Vector{Num},
         jacobian::Matrix{Num},
         forcing::Matrix{Num},
+        ansatz::Dict{Num,Vector{FourierComponent}},
+        ansatz_forcing::Dict{Num,Matrix{FourierComponent}},
         source_equations::T,
     ) where {T}
-        return new{T}(equations, variables, parameters, jacobian, forcing, source_equations)
+        return new{T}(
+            equations,
+            variables,
+            parameters,
+            jacobian,
+            forcing,
+            ansatz,
+            ansatz_forcing,
+            source_equations,
+        )
     end
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+The harmonic ansatz of the natural variables of `variables`, as one [`FourierComponent`](@ref)
+per harmonic variable.
+"""
+function harmonic_ansatz(variables::Vector{HarmonicVariable})
+    ansatz = Dict{Num,Vector{FourierComponent}}()
+    for hv in variables
+        hv.kind in (LimitCycleFrequency, Unassigned) && continue
+        component = if hv.kind in (CosineQuadrature, RealPart)
+            FourierComponent(hv.ω, hv.symbol, Num(0))
+        elseif hv.kind in (SineQuadrature, ImaginaryPart)
+            FourierComponent(hv.ω, Num(0), hv.symbol)
+        else
+            FourierComponent(Num(0), hv.symbol, Num(0))
+        end
+        push!(get!(Vector{FourierComponent}, ansatz, hv.natural_variable), component)
+    end
+    return ansatz
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+The `ansatz_forcing` of an `ansatz` that no force enters, with `columns` columns.
+"""
+function unforced_ansatz(ansatz::Dict{Num,Vector{FourierComponent}}, columns::Int)
+    return Dict(
+        x => FourierComponent[
+            FourierComponent(c.frequency, Num(0), Num(0)) for c in series, _ in 1:columns
+        ] for (x, series) in ansatz
+    )
+end
+
+function substitute_all(c::FourierComponent, rules)
+    terms = (c.frequency, c.cosine, c.sine)
+    return FourierComponent((Num(substitute_all(unwrap(x), rules)) for x in terms)...)
 end
 
 """
@@ -160,6 +228,8 @@ function Base.copy(eom::HarmonicEquation)
         copy(eom.parameters),
         copy(eom.jacobian),
         copy(eom.forcing),
+        Dict(x => copy(series) for (x, series) in eom.ansatz),
+        Dict(x => copy(series) for (x, series) in eom.ansatz_forcing),
         copy_source(eom.source_equations),
     )
 end
@@ -172,6 +242,14 @@ function substitute_all(eom::HarmonicEquation, rules::Union{Dict,Pair})::Harmoni
     new_eom = copy(eom)
     new_eom.equations = expand_derivatives.(substitute_all(eom.equations, rules))
     new_eom.forcing = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.forcing]
+    new_eom.ansatz = Dict(
+        x => FourierComponent[substitute_all(c, rules) for c in series] for
+        (x, series) in eom.ansatz
+    )
+    new_eom.ansatz_forcing = Dict(
+        x => FourierComponent[substitute_all(c, rules) for c in series] for
+        (x, series) in eom.ansatz_forcing
+    )
     return new_eom
 end
 
