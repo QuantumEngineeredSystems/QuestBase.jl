@@ -10,11 +10,12 @@ Typically `T` is a [`DifferentialEquation`](@ref), but a `HarmonicEquation` can 
 derived from a
 [`QuantumCumulants.MeanfieldEquations`](https://qojulia.github.io/QuantumCumulants.jl/stable/api/#QuantumCumulants.MeanfieldEquations).
 
-The equations keep the orientation of the system they were derived from: the equations of the
-harmonics of a natural variable are its equation `lhs ~ rhs` projected onto the harmonics, with
-the time derivatives on the left. A force added to the right-hand side of the natural
-equation therefore enters the right-hand side of its harmonic equations, which is how a
-linear response probes them.
+How a force on the natural equations enters the harmonic equations is stored in `forcing`.
+Its column `j` is the response of the equations, `-∂(lhs - rhs)/∂f`, to a force `f` added to
+the right-hand side of the natural equation of `variables[j]`, along its ansatz: `f cos(ωt)`,
+`f sin(ωt)` or `f`. For mean-field equations, `ȧ = … + f`, it is the identity. It has no
+columns when the equations were not derived with this force, and it follows the equations
+through [`rearrange!`](@ref) and [`substitute_all`](@ref).
 
 # Fields
 $(TYPEDFIELDS)
@@ -28,6 +29,8 @@ mutable struct HarmonicEquation{T}
     parameters::Vector{Num}
     "The Jacobian of the harmonic equations."
     jacobian::Matrix{Num}
+    "The response of the equations to a force on the natural equations, see above."
+    forcing::Matrix{Num}
     "The system of equations of motion the harmonic equations were derived from."
     source_equations::T
 
@@ -42,6 +45,7 @@ mutable struct HarmonicEquation{T}
                 variables,
                 Num[],
                 dummy_symbolic_Jacobian(length(variables)),
+                zeros(Num, length(equations), 0),
                 nat_eq,
             );
             x.parameters=harmonic_parameters(x);
@@ -59,6 +63,7 @@ mutable struct HarmonicEquation{T}
             variables,
             parameters,
             dummy_symbolic_Jacobian(length(variables)),
+            zeros(Num, length(equations), 0),
             source_equations,
         )
     end
@@ -67,9 +72,10 @@ mutable struct HarmonicEquation{T}
         variables::Vector{HarmonicVariable},
         parameters::Vector{Num},
         jacobian::Matrix{Num},
+        forcing::Matrix{Num},
         source_equations::T,
     ) where {T}
-        return new{T}(equations, variables, parameters, jacobian, source_equations)
+        return new{T}(equations, variables, parameters, jacobian, forcing, source_equations)
     end
 end
 
@@ -152,6 +158,7 @@ function Base.copy(eom::HarmonicEquation)
         map(copy, eom.variables),
         copy(eom.parameters),
         copy(eom.jacobian),
+        copy(eom.forcing),
         copy_source(eom.source_equations),
     )
 end
@@ -163,6 +170,7 @@ copy_source(source) = deepcopy(source)
 function substitute_all(eom::HarmonicEquation, rules::Union{Dict,Pair})::HarmonicEquation
     new_eom = copy(eom)
     new_eom.equations = expand_derivatives.(substitute_all(eom.equations, rules))
+    new_eom.forcing = substitute_all(eom.forcing, rules)
     return new_eom
 end
 
@@ -210,7 +218,16 @@ of the `DifferentialEquation` method, because downstream code reads the vector f
 left-hand sides.
 """
 function rearrange!(eom::HarmonicEquation, new_rhs::Vector{Num})
-    eom.equations = solve_linear_system(eom.equations, new_rhs) .~ new_rhs
+    # the forces enter as symbols, so that they follow the equations through the solve
+    forces = [Symbolics.variable(gensym(:force)) for _ in axes(eom.forcing, 2)]
+    forced = [
+        eq.lhs - eq.rhs - sum(eom.forcing[i, :] .* forces; init=Num(0)) ~ 0 for
+        (i, eq) in enumerate(eom.equations)
+    ]
+    solved = solve_linear_system(forced, new_rhs)
+    eom.forcing = [-expand_derivatives(Differential(f)(s)) for s in solved, f in forces]
+    unforced = Dict(f => 0 for f in forces)
+    eom.equations = substitute_all(solved, unforced) .~ new_rhs
     return eom
 end
 

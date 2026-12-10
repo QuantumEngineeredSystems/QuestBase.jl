@@ -53,12 +53,14 @@ hv2 = HarmonicVariable(v, "test", SineQuadrature, Num(1.0), y)
     end
 
     heq3 = HarmonicEquation(
-        [eq1, eq2], [hv1, hv2], Num[], Num[1 1; 1 1], DifferentialEquation()
+        [eq1, eq2], [hv1, hv2], Num[], Num[1 1; 1 1], Num[1 0; 0 1], DifferentialEquation()
     )
     @test isempty(source(heq3).harmonics)
 
     # the source system is not restricted to a DifferentialEquation
-    heq4 = HarmonicEquation([eq1, eq2], [hv1, hv2], Num[], Num[1 1; 1 1], "meanfield")
+    heq4 = HarmonicEquation(
+        [eq1, eq2], [hv1, hv2], Num[], Num[1 1; 1 1], Num[1 0; 0 1], "meanfield"
+    )
     @test source(heq4) == "meanfield"
     @test source_type(heq4) == String
 end
@@ -128,4 +130,18 @@ end
     list = get_all_terms.(Symbolics.expand_derivatives.(declared))
     list = unique(filter(x -> !(x isa Real), Symbolics.unwrap.(reduce(vcat, list))))
     @test all(map(x -> !hasproperty(x, :arguments), list))
+end
+
+@testset "forcing follows rearrange" begin
+    # 2u̇ + v = f₁ and 3v̇ - u = f₂, solved for the derivatives: u̇ = (f₁ - v)/2, v̇ = (f₂ + u)/3
+    eqs = [2D(u) + v ~ 0, 3D(v) - u ~ 0]
+    heq = HarmonicEquation(eqs, [hv1, hv2], Num[], Num[1 1; 1 1], Num[1 0; 0 1], nat_eq)
+    @test size(HarmonicEquation(eqs, [hv1, hv2], nat_eq).forcing) == (2, 0)
+    rearranged = rearrange_standard(heq)
+    @test isequal(Symbolics.simplify.(rearranged.forcing), Num[-1//2 0; 0 -1//3])
+    @test isequal(heq.forcing, Num[1 0; 0 1]) # the original is untouched
+    # a substitution reaches the forcing too
+    @variables m
+    heq_m = HarmonicEquation(eqs, [hv1, hv2], Num[], Num[1 1; 1 1], Num[m 0; 0 1], nat_eq)
+    @test isequal(substitute_all(heq_m, m => 2).forcing, Num[2 0; 0 1])
 end
