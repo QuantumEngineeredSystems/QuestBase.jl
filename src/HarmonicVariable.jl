@@ -101,6 +101,14 @@ function show_ansatz(var::HarmonicVariable)
     return string(var.symbol) * "*" * trig * "(" * string(var.ω) * t * ")"
 end
 
+"The term `(u + i v) e^{-iωt}` of the complex amplitude `u + i v` of a complex variable."
+function show_ansatz(u::HarmonicVariable, v::HarmonicVariable)
+    t = only(arguments(unwrap(u.natural_variable)))
+    amplitude = "(" * string(u.symbol) * " + i " * string(v.symbol) * ")"
+    isequal(u.ω, 0) && return amplitude
+    return amplitude * "*exp(-i" * string(u.ω) * string(t) * ")"
+end
+
 Base.display(var::HarmonicVariable) = display(var.name)
 Base.display(var::Vector{HarmonicVariable}) = display.(getfield.(var, Symbol("name")))
 

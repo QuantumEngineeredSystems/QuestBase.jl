@@ -203,9 +203,12 @@ end
 function show_ansatz(eom::HarmonicEquation)
     natural_variables = unique(Num[hv.natural_variable for hv in eom.variables])
     lines = map(natural_variables) do nat_var
+        own = filter(eom.variables) do hv
+            return isequal(nat_var, hv.natural_variable) && hv.kind != LimitCycleFrequency
+        end
         terms = String[
-            show_ansatz(hv) for hv in eom.variables if
-            isequal(nat_var, hv.natural_variable) && hv.kind != LimitCycleFrequency
+            hv.kind == RealPart ? show_ansatz(hv, own[i + 1]) : show_ansatz(hv) for
+            (i, hv) in enumerate(own) if hv.kind != ImaginaryPart
         ]
         return "\n" * string(nat_var) * " = " * join(terms, " + ")
     end

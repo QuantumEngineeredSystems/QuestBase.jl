@@ -142,3 +142,35 @@ end
     # Test invalid equation format
     @test_throws ArgumentError DifferentialEquation([d(x, t, 2) ~ F * cos(ω * t)], [x, y])
 end
+
+@testset "complex and first-order variables" begin
+    @variables t Δ κ g F γ ω0 ω
+    @variables a(t)::Complex x(t)
+    # a cavity a, complex and of first order, drives a mechanical x, real and of second order
+    eqs = [
+        d(a, t) ~ -im * Δ * a - κ / 2 * a - im * g * a * x + F,
+        d(x, t, 2) + γ * d(x, t) + ω0^2 * x ~ g * conj(a) * a,
+    ]
+    diff_eq = DifferentialEquation(eqs, [a, x])
+    aᵣ, aᵢ = only(values(diff_eq.complex_variables))
+    @test isequal(get_variables(diff_eq), [aᵣ, aᵢ, x])
+    @eqtest diff_eq.equations[aᵣ].rhs == F + Δ * aᵢ - κ / 2 * aᵣ + g * aᵢ * x
+    @eqtest diff_eq.equations[x].rhs == g * aᵣ^2 + g * aᵢ^2
+
+    # each variable in standard form for the order of its own equation
+    @test [QuestBase.derivative_order(diff_eq, v) for v in get_variables(diff_eq)] == [1, 1, 2]
+    @test isequal(
+        [eq.lhs for eq in values(rearrange_standard(diff_eq).equations)],
+        [d(aᵣ, t), d(aᵢ, t), d(x, t, 2)],
+    )
+    @test is_rearranged_standard(rearrange_standard(diff_eq))
+
+    # a harmonic of a complex variable goes to both of its parts
+    add_harmonic!(diff_eq, a, ω)
+    @test isequal(collect(diff_eq.harmonics[aᵣ]), [ω])
+    @test isequal(collect(diff_eq.harmonics[aᵢ]), [ω])
+    @test isequal(copy(diff_eq).complex_variables, diff_eq.complex_variables)
+
+    # a real variable cannot have an imaginary equation
+    @test_throws ArgumentError DifferentialEquation([d(x, t) ~ im * x], [x])
+end

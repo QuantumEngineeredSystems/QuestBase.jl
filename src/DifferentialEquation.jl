@@ -5,6 +5,11 @@ Holds differential equation(s) of motion and a set of harmonics to expand each v
 This is the primary input for `HarmonicBalance.jl`. After inputting the equations,
 the harmonics ansatz needs to be specified using `add_harmonic!`.
 
+Each variable has an equation of its own order, first or second, and is real or complex. A
+complex variable `a`, declared as `@variables a(t)::Complex`, is held by its real and
+imaginary parts `aᵣ(t)` and `aᵢ(t)`, which replace `real(a)` and `imag(a)` everywhere and
+carry the real and imaginary parts of its equation. `complex_variables` assigns them to `a`.
+
 # Fields
 $(TYPEDFIELDS)
 
@@ -27,13 +32,23 @@ mutable struct DifferentialEquation
     equations::OrderedDict{Num,Equation}
     """Assigns to each variable a set of harmonics."""
     harmonics::OrderedDict{Num,OrderedSet{Num}}
+    """Assigns to each complex variable its real and imaginary parts, see above."""
+    complex_variables::OrderedDict{Num,Tuple{Num,Num}}
 
     function DifferentialEquation(eqs)
-        return new(eqs, OrderedDict(var => OrderedSet() for var in keys(eqs)))
+        return new(
+            eqs,
+            OrderedDict(var => OrderedSet() for var in keys(eqs)),
+            OrderedDict{Num,Tuple{Num,Num}}(),
+        )
     end
 
     function DifferentialEquation()
-        return new(OrderedDict{Num,Equation}(), OrderedDict{Num,OrderedSet{Num}}())
+        return new(
+            OrderedDict{Num,Equation}(),
+            OrderedDict{Num,OrderedSet{Num}}(),
+            OrderedDict{Num,Tuple{Num,Num}}(),
+        )
     end
 
     function DifferentialEquation(eqs::Vector{Equation}, vars::Vector{Num})
@@ -73,12 +88,76 @@ mutable struct DifferentialEquation
     DifferentialEquation(lhs::Num, var::Num) = DifferentialEquation([lhs ~ Int(0)], [var])
 end
 
+"""
+$(TYPEDSIGNATURES)
+
+The system of the equations `eqs` of the variables `vars`, real or complex. The equation of a
+complex variable, such as `d(a, t) ~ -im * Δ * a + F`, holds its real and imaginary parts, as
+does that of a real variable that involves complex ones, such as `g * conj(a) * a`; the
+imaginary part of the latter must vanish.
+"""
+function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
+    length(eqs) == length(vars) ||
+        throw(ArgumentError("The number of equations and variables are not the same."))
+    diff_eq = DifferentialEquation()
+    rules = Dict{Num,Num}()
+    for var in vars
+        var isa Complex{Num} && !isequal(var.im, 0) || continue
+        natural = Num(only(arguments(unwrap(var.re))))
+        t = only(arguments(unwrap(natural)))
+        name = var_name(natural)
+        parts = (declare_variable(name * "ᵣ", Num(t)), declare_variable(name * "ᵢ", Num(t)))
+        diff_eq.complex_variables[natural] = parts
+        # `substitute` does not reach into derivatives, which therefore have rules of their own
+        for (part, symbol) in zip((var.re, var.im), parts), k in 0:2
+            rules[d(part, Num(t), k)] = d(symbol, Num(t), k)
+        end
+    end
+    for (eq, var) in zip(eqs, vars)
+        # folding evaluates the constants the split leaves, such as `exp(0)` from `exp(-iωt)`
+        real_parts = Equation[
+            Symbolics.substitute(e, rules; fold=Val(true)) for e in complex_equation(eq)
+        ]
+        if var isa Complex{Num} && !isequal(var.im, 0)
+            length(real_parts) == 2 || throw(
+                ArgumentError("The equation of the complex variable $var is real: $eq.")
+            )
+            natural = Num(only(arguments(unwrap(var.re))))
+            for (part, e) in zip(diff_eq.complex_variables[natural], real_parts)
+                diff_eq.equations[part] = e
+                diff_eq.harmonics[part] = OrderedSet{Num}()
+            end
+        else
+            x = var isa Complex{Num} ? var.re : var
+            imaginary = real_parts[2:end]
+            all(e -> isequal(Symbolics.expand(e.lhs - e.rhs), 0), imaginary) || throw(
+                ArgumentError(
+                    "The equation of the real variable $x has an imaginary part: \
+                    $(only(imaginary)).",
+                ),
+            )
+            diff_eq.equations[x] = first(real_parts)
+            diff_eq.harmonics[x] = OrderedSet{Num}()
+        end
+    end
+    return diff_eq
+end
+
+DifferentialEquation(eq, var::Complex{Num}) = DifferentialEquation([eq], [var])
+
+"The real and imaginary parts of an equation, or only its real part if it is real."
+complex_equation(eq::Equation) = Equation[eq]
+complex_equation(eq::AbstractVector{Equation}) = Equation[eq...]
+complex_equation(eq::Num) = Equation[eq ~ 0]
+complex_equation(eq::Complex{Num}) = Equation[real(eq) ~ 0, imag(eq) ~ 0]
+
 function Base.copy(diff_eq::DifferentialEquation)
     new_eq = DifferentialEquation()
     new_eq.equations = copy(diff_eq.equations)
     new_eq.harmonics = OrderedDict{Num,OrderedSet{Num}}(
         var => copy(harmonics) for (var, harmonics) in diff_eq.harmonics
     )
+    new_eq.complex_variables = copy(diff_eq.complex_variables)
     return new_eq
 end
 
@@ -86,9 +165,16 @@ end
 function Base.show(io::IO, diff_eq::DifferentialEquation)
     println(io, "System of ", length(keys(diff_eq.equations)), " differential equations")
     println(io, "Variables:       ", join(keys(diff_eq.equations), ", "))
+    for (a, (re, im)) in diff_eq.complex_variables
+        println(io, "Complex:         ", a, " = ", re, " + i ", im)
+    end
     print(io, "Harmonic ansatz: ")
+    imaginary_parts = [last(parts) for parts in values(diff_eq.complex_variables)]
     for var in keys(diff_eq.harmonics)
-        print(io, string(var), " => ", join(string.(diff_eq.harmonics[var]), ", "))
+        any(isequal(var), imaginary_parts) && continue
+        i = findfirst(parts -> isequal(first(parts), var), diff_eq.complex_variables)
+        name = isnothing(i) ? string(var) : string(i)
+        print(io, name, " => ", join(string.(diff_eq.harmonics[var]), ", "))
         print(io, ";   ")
     end
     println(io, "\n")
@@ -168,6 +254,43 @@ end
 """
 $(TYPEDSIGNATURES)
 
+Add the harmonic `ω` to the complex variable `var` of `diff_eom`, as the term
+`(u + i v) e^{-iωt}` of its harmonic ansatz.
+"""
+function add_harmonic!(diff_eom::DifferentialEquation, var::Complex{Num}, ω)
+    natural = Num(only(arguments(unwrap(var.re))))
+    haskey(diff_eom.complex_variables, natural) ||
+        throw(ArgumentError("$natural is not a complex variable of the system."))
+    for part in diff_eom.complex_variables[natural]
+        push!.(Ref(diff_eom.harmonics[part]), ω)
+    end
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+The order of the highest derivative of `var` in its equation in `diff_eom`.
+"""
+function derivative_order(diff_eom::DifferentialEquation, var::Num)
+    eq = diff_eom.equations[var]
+    terms = Symbolics.get_variables(eq.lhs - eq.rhs)
+    orders = [
+        count_derivatives(term) for
+        term in terms if isequal(Num(term), var) || is_derivative_of(term, var)
+    ]
+    return maximum(orders; init=0)
+end
+
+"Whether `term` is a derivative of `var`."
+function is_derivative_of(term, var::Num)
+    is_derivative(term) || return false
+    return isequal(Num(only(arguments(term))), var)
+end
+
+"""
+$(TYPEDSIGNATURES)
+
 Return the equations of `eom`.
 """
 get_equations(eom::DifferentialEquation) = collect(values(eom.equations))
@@ -179,10 +302,15 @@ Checks if the differential equations in `eom` are arranged in standard form, whe
 derivative of each variable appears isolated on the left-hand side. The default degree is 2,
 corresponding to second-order differential equations.
 """
-function is_rearranged_standard(eom::DifferentialEquation, degree=2)
+function is_rearranged_standard(eom::DifferentialEquation, degree::Int)
     tvar = get_independent_variables(eom)[1]
     D = Differential(tvar)^degree
     return isequal(getfield.(values(eom.equations), :lhs), D.(get_variables(eom)))
+end
+function is_rearranged_standard(eom::DifferentialEquation)
+    t = get_independent_variables(eom)[1]
+    highest = Num[d(x, t, derivative_order(eom, x)) for x in get_variables(eom)]
+    return isequal(getfield.(values(eom.equations), :lhs), highest)
 end
 
 """
@@ -213,7 +341,7 @@ Rearrange `eom` to standard form, where the highest derivative of each variable 
 `degree`, default 2) appears isolated on the left-hand side. Modifies `eom` in place and
 returns it.
 """
-function rearrange_standard!(eom::DifferentialEquation, degree=2)
+function rearrange_standard!(eom::DifferentialEquation, degree::Int)
     tvar = get_independent_variables(eom)[1]
     D = Differential(tvar)^degree
     return rearrange!(eom, D.(get_variables(eom)))
@@ -222,11 +350,24 @@ end
 """
 $(TYPEDSIGNATURES)
 
+Rearrange `eom` to standard form, with the highest derivative of each variable, of the order
+of its equation, isolated on the left-hand side. Modifies `eom` in place and returns it.
+"""
+function rearrange_standard!(eom::DifferentialEquation)
+    t = get_independent_variables(eom)[1]
+    highest = Num[d(x, t, derivative_order(eom, x)) for x in get_variables(eom)]
+    return rearrange!(eom, highest)
+end
+
+"""
+$(TYPEDSIGNATURES)
+
 Non-mutating version of [`rearrange_standard!`](@ref).
 """
-function rearrange_standard(eom::DifferentialEquation, degree=2)
+function rearrange_standard(eom::DifferentialEquation, degree::Int)
     return rearrange_standard!(copy(eom), degree)
 end
+rearrange_standard(eom::DifferentialEquation) = rearrange_standard!(copy(eom))
 
 function get_variables_nums(vars::Vector{Num})
     return unique(flatten([Num.(get_variables(x)) for x in vars]))
