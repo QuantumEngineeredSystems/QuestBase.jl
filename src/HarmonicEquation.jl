@@ -170,7 +170,7 @@ copy_source(source) = deepcopy(source)
 function substitute_all(eom::HarmonicEquation, rules::Union{Dict,Pair})::HarmonicEquation
     new_eom = copy(eom)
     new_eom.equations = expand_derivatives.(substitute_all(eom.equations, rules))
-    new_eom.forcing = substitute_all(eom.forcing, rules)
+    new_eom.forcing = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.forcing]
     return new_eom
 end
 
@@ -218,16 +218,19 @@ of the `DifferentialEquation` method, because downstream code reads the vector f
 left-hand sides.
 """
 function rearrange!(eom::HarmonicEquation, new_rhs::Vector{Num})
-    # the forces enter as symbols, so that they follow the equations through the solve
-    forces = [Symbolics.variable(gensym(:force)) for _ in axes(eom.forcing, 2)]
-    forced = [
-        eq.lhs - eq.rhs - sum(eom.forcing[i, :] .* forces; init=Num(0)) ~ 0 for
-        (i, eq) in enumerate(eom.equations)
+    # the equations are linear in `new_rhs`, `A ẋ + r = 0`, and solve to `ẋ = -A⁻¹ r`. A force
+    # turns `r` into `r - F f`, so that the forcing `F` turns into `-A⁻¹ F`
+    still = Dict{Num,Num}(x => 0 for x in new_rhs)
+    homogeneous = Num[
+        eq.lhs - eq.rhs - Num(substitute_all(unwrap(eq.lhs - eq.rhs), still)) for
+        eq in eom.equations
     ]
-    solved = solve_linear_system(forced, new_rhs)
-    eom.forcing = [-expand_derivatives(Differential(f)(s)) for s in solved, f in forces]
-    unforced = Dict(f => 0 for f in forces)
-    eom.equations = substitute_all(solved, unforced) .~ new_rhs
+    columns = map(axes(eom.forcing, 2)) do j
+        forced = Equation[h - F ~ 0 for (h, F) in zip(homogeneous, eom.forcing[:, j])]
+        return -solve_linear_system(forced, new_rhs)
+    end
+    eom.forcing = Num[columns[j][i] for i in eachindex(eom.equations), j in eachindex(columns)]
+    eom.equations = solve_linear_system(eom.equations, new_rhs) .~ new_rhs
     return eom
 end
 

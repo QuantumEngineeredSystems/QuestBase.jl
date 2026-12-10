@@ -1,13 +1,13 @@
 """
 Role of a [`HarmonicVariable`](@ref) in the ansatz of its natural variable.
 
-- `CosineQuadrature`: the variable `u` multiplying `cos(ωt)`.
-- `SineQuadrature`: the variable `v` multiplying `sin(ωt)`.
+- `CosineQuadrature`: the variable `u` multiplying `cos(ωt)` in a real natural variable.
+- `SineQuadrature`: the variable `v` multiplying `sin(ωt)` in a real natural variable.
 - `ZeroHarmonic`: the constant part `a`.
 - `LimitCycleFrequency`: the limit-cycle frequency that replaces a gauge-fixed quadrature.
-- `RealPart`: the real part `aᵣ` of a complex amplitude `a = aᵣ + i aᵢ` in a frame whose
-  frequency is unknown, such as `⟨a⟩` of mean-field equations without a frame frequency.
-  Its `ω` is a symbol standing for the unknown frame frequency, which has no value.
+- `RealPart`: the real part `aᵣ` of the complex amplitude `a = aᵣ + i aᵢ` of a complex
+  natural variable `a e^{-iωt}`, such as `⟨a⟩` of mean-field equations in the frame `ω`.
+  When the frame frequency is unknown, `ω` is a symbol for it that is not a parameter.
 - `ImaginaryPart`: the imaginary part `aᵢ` of such a complex amplitude.
 - `Unassigned`: a bare symbol outside any harmonic ansatz.
 """
@@ -53,7 +53,8 @@ mutable struct HarmonicVariable
     """Role of the variable in the ansatz."""
     kind::HarmonicKind
     """
-    The harmonic being described, a symbol without value for `RealPart` and `ImaginaryPart`.
+    The harmonic being described. For `RealPart` and `ImaginaryPart`, the frame frequency,
+    a symbol that is not a parameter when it is unknown.
     """
     ω::Num
     """The natural variable whose harmonic is being described."""
@@ -75,9 +76,10 @@ function Base.show(io::IO, hv::HarmonicVariable)
         s =
             "Harmonic variable " *
             string.(hv.symbol) *
-            " for the complex amplitude " *
+            " for the complex amplitude of " *
             string(hv.natural_variable) *
-            " in a frame of unknown frequency"
+            " in the frame " *
+            string(hv.ω)
     else
         s =
             "Harmonic variable " *
