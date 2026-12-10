@@ -13,7 +13,8 @@ derived from a
 How a force on the natural equations enters the harmonic equations is stored in `forcing`.
 Its column `j` is the response of the equations, `-∂(lhs - rhs)/∂f`, to a force `f` added to
 the right-hand side of the natural equation of `variables[j]`, along its ansatz: `f cos(ωt)`,
-`f sin(ωt)` or `f`. For mean-field equations, `ȧ = … + f`, it is the identity. It has no
+`f sin(ωt)` or `f`. For mean-field equations, the force on `ȧ = … + f` also enters the
+equations of the higher moments of `a`. It has no
 columns when the equations were not derived with this force, and it follows the equations
 through [`rearrange!`](@ref) and [`substitute_all`](@ref).
 
@@ -229,7 +230,9 @@ function rearrange!(eom::HarmonicEquation, new_rhs::Vector{Num})
         forced = Equation[h - F ~ 0 for (h, F) in zip(homogeneous, eom.forcing[:, j])]
         return -solve_linear_system(forced, new_rhs)
     end
-    eom.forcing = Num[columns[j][i] for i in eachindex(eom.equations), j in eachindex(columns)]
+    eom.forcing = Num[
+        columns[j][i] for i in eachindex(eom.equations), j in eachindex(columns)
+    ]
     eom.equations = solve_linear_system(eom.equations, new_rhs) .~ new_rhs
     return eom
 end
