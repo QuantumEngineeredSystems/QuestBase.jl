@@ -133,7 +133,7 @@ function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
             all(e -> isequal(Symbolics.expand(e.lhs - e.rhs), 0), imaginary) || throw(
                 ArgumentError(
                     "The equation of the real variable $x has an imaginary part: \
-                    $(only(imaginary)).",
+                    $(only(imaginary))."
                 ),
             )
             diff_eq.equations[x] = first(real_parts)
@@ -275,7 +275,7 @@ The order of the highest derivative of `var` in its equation in `diff_eom`.
 function derivative_order(diff_eom::DifferentialEquation, var::Num)
     eq = diff_eom.equations[var]
     terms = Symbolics.get_variables(eq.lhs - eq.rhs)
-    orders = [
+    orders = Int[
         count_derivatives(term) for
         term in terms if isequal(Num(term), var) || is_derivative_of(term, var)
     ]
