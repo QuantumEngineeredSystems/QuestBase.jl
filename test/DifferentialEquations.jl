@@ -4,6 +4,7 @@ using Symbolics
 using OrderedCollections
 using QuestBase:
     d,
+    derivative_order,
     DifferentialEquation,
     @eqtest,
     get_variables,
@@ -158,7 +159,7 @@ end
     @eqtest diff_eq.equations[x].rhs == g * aᵣ^2 + g * aᵢ^2
 
     # each variable in standard form for the order of its own equation
-    @test [QuestBase.derivative_order(diff_eq, v) for v in get_variables(diff_eq)] == [1, 1, 2]
+    @test [derivative_order(diff_eq, v) for v in get_variables(diff_eq)] == [1, 1, 2]
     @test isequal(
         [eq.lhs for eq in values(rearrange_standard(diff_eq).equations)],
         [d(aᵣ, t), d(aᵢ, t), d(x, t, 2)],
@@ -176,7 +177,7 @@ end
 
     # the parts of a complex variable carry its derivatives of any order
     jerk = DifferentialEquation(d(a, t, 3) ~ -im * a, a)
-    @test QuestBase.derivative_order(jerk, aᵣ) == 3
+    @test derivative_order(jerk, aᵣ) == 3
     @test isequal(
         [eq.lhs for eq in values(rearrange_standard(jerk).equations)],
         [d(aᵣ, t, 3), d(aᵢ, t, 3)],

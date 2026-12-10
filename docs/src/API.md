@@ -46,6 +46,7 @@ QuestBase.rearrange_standard(::QuestBase.HarmonicEquation)
 QuestBase.rearrange_standard!(::QuestBase.HarmonicEquation)
 QuestBase.rearrange
 QuestBase.is_rearranged
+QuestBase.substitute_all
 ```
 
 ## Symbolic Utilities

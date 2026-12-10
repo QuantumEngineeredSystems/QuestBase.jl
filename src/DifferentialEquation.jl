@@ -375,10 +375,10 @@ $(TYPEDSIGNATURES)
 
 Non-mutating version of [`rearrange_standard!`](@ref).
 """
+rearrange_standard(eom::DifferentialEquation) = rearrange_standard!(copy(eom))
 function rearrange_standard(eom::DifferentialEquation, degree::Int)
     return rearrange_standard!(copy(eom), degree)
 end
-rearrange_standard(eom::DifferentialEquation) = rearrange_standard!(copy(eom))
 
 function get_variables_nums(vars::Vector{Num})
     return unique(flatten([Num.(get_variables(x)) for x in vars]))
