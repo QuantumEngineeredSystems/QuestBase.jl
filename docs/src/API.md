@@ -19,6 +19,7 @@ QuestBase.rearrange_standard(::QuestBase.DifferentialEquation)
 QuestBase.rearrange_standard!(::QuestBase.DifferentialEquation)
 QuestBase.rearrange!
 QuestBase.is_rearranged_standard
+QuestBase.derivative_order
 QuestBase.get_equations
 QuestBase.get_independent_variables(::QuestBase.DifferentialEquation)
 QuestBase.get_variables(::QuestBase.DifferentialEquation)

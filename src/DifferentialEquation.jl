@@ -5,7 +5,7 @@ Holds differential equation(s) of motion and a set of harmonics to expand each v
 This is the primary input for `HarmonicBalance.jl`. After inputting the equations,
 the harmonics ansatz needs to be specified using `add_harmonic!`.
 
-Each variable has an equation of its own order, first or second, and is real or complex. A
+Each variable has an equation of its own order, any order, and is real or complex. A
 complex variable `a`, declared as `@variables a(t)::Complex`, is held by its real and
 imaginary parts `aᵣ(t)` and `aᵢ(t)`, which replace `real(a)` and `imag(a)` everywhere and
 carry the real and imaginary parts of its equation. `complex_variables` assigns them to `a`.
@@ -25,6 +25,13 @@ julia> DifferentialEquation(d(x,t,2) + ω0^2 * x ~ F * cos(ω*t), x);
 julia> DifferentialEquation(
     [d(x,t,2) + ω0^2 * x - k*y, d(y,t,2) + ω0^2 * y - k*x] .~ [F * cos(ω*t), 0], [x,y]
 );
+
+# a first-order logistic equation with a modulated growth rate
+julia> DifferentialEquation(d(x,t) ~ (1 + F * cos(ω*t)) * x - x^2, x);
+
+# a driven Kerr cavity, a complex first-order equation
+julia> @variables a(t)::Complex, κ;
+julia> DifferentialEquation(d(a,t) ~ -im * ω0 * a - κ/2 * a - im * k * conj(a) * a * a + F, a);
 ```
 """
 mutable struct DifferentialEquation
@@ -101,6 +108,10 @@ function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
         throw(ArgumentError("The number of equations and variables are not the same."))
     diff_eq = DifferentialEquation()
     rules = Dict{Num,Num}()
+    split = [complex_equation(eq) for eq in eqs]
+    highest = maximum(Iterators.flatten(split); init=0) do e
+        return maximum(count_derivatives, Symbolics.get_variables(e); init=0)
+    end
     for var in vars
         var isa Complex{Num} && !isequal(var.im, 0) || continue
         natural = Num(only(arguments(unwrap(var.re))))
@@ -109,15 +120,13 @@ function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
         parts = (declare_variable(name * "ᵣ", Num(t)), declare_variable(name * "ᵢ", Num(t)))
         diff_eq.complex_variables[natural] = parts
         # `substitute` does not reach into derivatives, which therefore have rules of their own
-        for (part, symbol) in zip((var.re, var.im), parts), k in 0:2
+        for (part, symbol) in zip((var.re, var.im), parts), k in 0:highest
             rules[d(part, Num(t), k)] = d(symbol, Num(t), k)
         end
     end
-    for (eq, var) in zip(eqs, vars)
+    for (eq, var) in zip(split, vars)
         # folding evaluates the constants the split leaves, such as `exp(0)` from `exp(-iωt)`
-        real_parts = Equation[
-            Symbolics.substitute(e, rules; fold=Val(true)) for e in complex_equation(eq)
-        ]
+        real_parts = Equation[Symbolics.substitute(e, rules; fold=Val(true)) for e in eq]
         if var isa Complex{Num} && !isequal(var.im, 0)
             length(real_parts) == 2 || throw(
                 ArgumentError("The equation of the complex variable $var is real: $eq.")
@@ -299,8 +308,8 @@ get_equations(eom::DifferentialEquation) = collect(values(eom.equations))
 $(TYPEDSIGNATURES)
 
 Checks if the differential equations in `eom` are arranged in standard form, where the highest
-derivative of each variable appears isolated on the left-hand side. The default degree is 2,
-corresponding to second-order differential equations.
+derivative of each variable appears isolated on the left-hand side: the derivative of order
+`degree` for every variable, or without `degree` that of the order of its own equation.
 """
 function is_rearranged_standard(eom::DifferentialEquation, degree::Int)
     tvar = get_independent_variables(eom)[1]
@@ -337,8 +346,9 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Rearrange `eom` to standard form, where the highest derivative of each variable (specified by
-`degree`, default 2) appears isolated on the left-hand side. Modifies `eom` in place and
+Rearrange `eom` to standard form, where the highest derivative of each variable appears
+isolated on the left-hand side: the derivative of order `degree` for every variable, or
+without `degree` that of the order of its own equation. Modifies `eom` in place and
 returns it.
 """
 function rearrange_standard!(eom::DifferentialEquation, degree::Int)

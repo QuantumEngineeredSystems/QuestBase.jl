@@ -94,11 +94,32 @@ end
 
 """Gives the relation between `var` and the underlying natural variable."""
 function show_ansatz(var::HarmonicVariable)
+    if var.kind == ImaginaryPart
+        t = only(arguments(unwrap(var.natural_variable)))
+        return "i " * string(var.symbol) * "*exp(-i" * string(var.ω) * string(t) * ")"
+    end
     var.kind in (CosineQuadrature, SineQuadrature) || return string(var.symbol)
     t = arguments(unwrap(var.natural_variable))
     t = length(t) == 1 ? string(t[1]) : error("more than 1 independent variable")
     trig = var.kind == CosineQuadrature ? "cos" : "sin"
     return string(var.symbol) * "*" * trig * "(" * string(var.ω) * t * ")"
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+The index in `variables` of the imaginary part of the complex amplitude whose real part is
+`real`: the `ImaginaryPart` of the same natural variable and frequency.
+"""
+function imaginary_partner(variables::Vector{HarmonicVariable}, real::HarmonicVariable)
+    i = findfirst(variables) do hv
+        return hv.kind == ImaginaryPart &&
+               isequal(hv.natural_variable, real.natural_variable) &&
+               isequal(hv.ω, real.ω)
+    end
+    isnothing(i) &&
+        throw(ArgumentError("The real part $(real.name) has no imaginary part."))
+    return i
 end
 
 "The term `(u + i v) e^{-iωt}` of the complex amplitude `u + i v` of a complex variable."

@@ -206,9 +206,16 @@ function show_ansatz(eom::HarmonicEquation)
         own = filter(eom.variables) do hv
             return isequal(nat_var, hv.natural_variable) && hv.kind != LimitCycleFrequency
         end
+        # an imaginary part shows with its real part, or alone if a limit cycle fixed that
+        paired(v) = any(own) do hv
+            return hv.kind == RealPart && isequal(hv.ω, v.ω)
+        end
         terms = String[
-            hv.kind == RealPart ? show_ansatz(hv, own[i + 1]) : show_ansatz(hv) for
-            (i, hv) in enumerate(own) if hv.kind != ImaginaryPart
+            if hv.kind == RealPart
+                show_ansatz(hv, own[imaginary_partner(own, hv)])
+            else
+                show_ansatz(hv)
+            end for hv in own if !(hv.kind == ImaginaryPart && paired(hv))
         ]
         return "\n" * string(nat_var) * " = " * join(terms, " + ")
     end
@@ -328,12 +335,31 @@ rearrange(eom::HarmonicEquation, new_rhs::Vector{Num}) = rearrange!(copy(eom), n
 """
 $(TYPEDSIGNATURES)
 
-Rearrange `eom` to the standard form, where the first derivative of each variable appears
-isolated on the right-hand side. Modifies `eom` in place and returns it.
+Rearrange `eom` to the standard form, where the highest derivative of each variable, at
+least the first, appears isolated on the right-hand side. Modifies `eom` in place and
+returns it.
 """
 function rearrange_standard!(eom::HarmonicEquation)
-    tvar = get_independent_variables(eom)[1]
-    return rearrange!(eom, d(get_variables(eom), tvar))
+    return rearrange!(eom, highest_derivatives(eom))
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+The order of the highest slow-time derivative of the harmonic variable `var` in `eom`.
+"""
+function derivative_order(eom::HarmonicEquation, var::Num)
+    orders = Int[
+        count_derivatives(node) for eq in eom.equations for
+        node in Symbolics.get_variables(eq.lhs - eq.rhs) if is_derivative_of(node, var)
+    ]
+    return maximum(orders; init=0)
+end
+
+"The highest slow-time derivative of each variable of `eom`, at least the first."
+function highest_derivatives(eom::HarmonicEquation)
+    T = get_independent_variables(eom)[1]
+    return Num[d(u, T, max(derivative_order(eom, u), 1)) for u in get_variables(eom)]
 end
 
 """
@@ -345,11 +371,10 @@ rearrange_standard(eom::HarmonicEquation) = rearrange_standard!(copy(eom))
 
 """
 $(TYPEDSIGNATURES)
-Check if `eom` is rearranged to the standard form, such that the derivatives of the variables are on one side.
+Check if `eom` is rearranged to the standard form, such that the highest derivatives of the variables are on one side.
 """
 function is_rearranged(eom::HarmonicEquation)
-    tvar = get_independent_variables(eom)[1]
-    dvar = d(get_variables(eom), tvar)
+    dvar = highest_derivatives(eom)
     lhs = getfield.(eom.equations, :lhs)
     rhs = getfield.(eom.equations, :rhs)
 

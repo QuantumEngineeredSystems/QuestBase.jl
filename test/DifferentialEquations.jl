@@ -173,4 +173,12 @@ end
 
     # a real variable cannot have an imaginary equation
     @test_throws ArgumentError DifferentialEquation([d(x, t) ~ im * x], [x])
+
+    # the parts of a complex variable carry its derivatives of any order
+    jerk = DifferentialEquation(d(a, t, 3) ~ -im * a, a)
+    @test QuestBase.derivative_order(jerk, aᵣ) == 3
+    @test isequal(
+        [eq.lhs for eq in values(rearrange_standard(jerk).equations)],
+        [d(aᵣ, t, 3), d(aᵢ, t, 3)],
+    )
 end
