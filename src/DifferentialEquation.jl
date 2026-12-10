@@ -139,12 +139,13 @@ function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
         else
             x = var isa Complex{Num} ? var.re : var
             imaginary = real_parts[2:end]
-            all(e -> isequal(Symbolics.expand(e.lhs - e.rhs), 0), imaginary) || throw(
-                ArgumentError(
-                    "The equation of the real variable $x has an imaginary part: \
+            all(e -> isequal(Num(Symbolics.expand(e.lhs - e.rhs)), Num(0)), imaginary) ||
+                throw(
+                    ArgumentError(
+                        "The equation of the real variable $x has an imaginary part: \
                     $(only(imaginary))."
-                ),
-            )
+                    ),
+                )
             diff_eq.equations[x] = first(real_parts)
             diff_eq.harmonics[x] = OrderedSet{Num}()
         end
