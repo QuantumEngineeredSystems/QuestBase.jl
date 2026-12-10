@@ -5,6 +5,10 @@ Role of a [`HarmonicVariable`](@ref) in the ansatz of its natural variable.
 - `SineQuadrature`: the variable `v` multiplying `sin(ωt)`.
 - `ZeroHarmonic`: the constant part `a`.
 - `LimitCycleFrequency`: the limit-cycle frequency that replaces a gauge-fixed quadrature.
+- `RealPart`: the real part `aᵣ` of a complex amplitude `a = aᵣ + i aᵢ` in a frame whose
+  frequency is unknown, such as `⟨a⟩` of mean-field equations without a frame frequency.
+  Its `ω` is a symbol standing for the unknown frame frequency, which has no value.
+- `ImaginaryPart`: the imaginary part `aᵢ` of such a complex amplitude.
 - `Unassigned`: a bare symbol outside any harmonic ansatz.
 """
 @enum HarmonicKind begin
@@ -12,19 +16,24 @@ Role of a [`HarmonicVariable`](@ref) in the ansatz of its natural variable.
     SineQuadrature
     ZeroHarmonic
     LimitCycleFrequency
+    RealPart
+    ImaginaryPart
     Unassigned
 end
 
 """
 $(TYPEDSIGNATURES)
 
-Short label of `kind` used in variable names: `u`, `v`, `a`, `Hopf` or the empty string.
+Short label of `kind` used in variable names: `u`, `v`, `a`, `Hopf`, `Re`, `Im` or the empty
+string.
 """
 function kind_label(kind::HarmonicKind)
     kind == CosineQuadrature && return "u"
     kind == SineQuadrature && return "v"
     kind == ZeroHarmonic && return "a"
     kind == LimitCycleFrequency && return "Hopf"
+    kind == RealPart && return "Re"
+    kind == ImaginaryPart && return "Im"
     return ""
 end
 
@@ -43,7 +52,9 @@ mutable struct HarmonicVariable
     name::String
     """Role of the variable in the ansatz."""
     kind::HarmonicKind
-    """The harmonic being described."""
+    """
+    The harmonic being described, a symbol without value for `RealPart` and `ImaginaryPart`.
+    """
     ω::Num
     """The natural variable whose harmonic is being described."""
     natural_variable::Num
@@ -60,6 +71,13 @@ end
 function Base.show(io::IO, hv::HarmonicVariable)
     if hv.kind == Unassigned
         s = "Harmonic variable " * string.(hv.symbol)
+    elseif hv.kind in (RealPart, ImaginaryPart)
+        s =
+            "Harmonic variable " *
+            string.(hv.symbol) *
+            " for the complex amplitude " *
+            string(hv.natural_variable) *
+            " in a frame of unknown frequency"
     else
         s =
             "Harmonic variable " *

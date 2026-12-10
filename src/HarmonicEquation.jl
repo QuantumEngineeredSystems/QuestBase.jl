@@ -10,6 +10,12 @@ Typically `T` is a [`DifferentialEquation`](@ref), but a `HarmonicEquation` can 
 derived from a
 [`QuantumCumulants.MeanfieldEquations`](https://qojulia.github.io/QuantumCumulants.jl/stable/api/#QuantumCumulants.MeanfieldEquations).
 
+The equations keep the orientation of the system they were derived from: the equations of the
+harmonics of a natural variable are its equation `lhs ~ rhs` projected onto the harmonics, with
+the time derivatives on the left. A force added to the right-hand side of the natural
+equation therefore enters the right-hand side of its harmonic equations, which is how a
+linear response probes them.
+
 # Fields
 $(TYPEDFIELDS)
 """
