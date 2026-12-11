@@ -5,6 +5,8 @@ using OrderedCollections
 using QuestBase:
     d,
     derivative_order,
+    natural_variable,
+    natural_variables,
     DifferentialEquation,
     @eqtest,
     get_variables,
@@ -166,10 +168,12 @@ end
     )
     @test is_rearranged_standard(rearrange_standard(diff_eq))
 
-    # a harmonic of a complex variable goes to both of its parts
+    # a complex variable carries its harmonics as a natural variable, not by its parts
+    natural = natural_variable(a)
+    @test isequal(natural_variables(diff_eq), [natural, x])
     add_harmonic!(diff_eq, a, ω)
-    @test isequal(collect(diff_eq.harmonics[aᵣ]), [ω])
-    @test isequal(collect(diff_eq.harmonics[aᵢ]), [ω])
+    @test isequal(collect(diff_eq.harmonics[natural]), [ω])
+    @test_throws ArgumentError add_harmonic!(diff_eq, aᵣ, ω)
     @test isequal(copy(diff_eq).complex_variables, diff_eq.complex_variables)
 
     # a real variable cannot have an imaginary equation

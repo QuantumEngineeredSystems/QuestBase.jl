@@ -24,6 +24,9 @@ QuestBase.derivative_orders
 QuestBase.get_equations
 QuestBase.get_independent_variables(::QuestBase.DifferentialEquation)
 QuestBase.get_variables(::QuestBase.DifferentialEquation)
+QuestBase.natural_variables
+QuestBase.natural_variable
+QuestBase.parts
 ```
 
 ### Harmonics
