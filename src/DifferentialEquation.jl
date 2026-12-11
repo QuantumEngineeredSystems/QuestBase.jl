@@ -338,9 +338,13 @@ function is_rearranged_standard(eom::DifferentialEquation, degree::Int)
     return isequal(getfield.(values(eom.equations), :lhs), D.(get_variables(eom)))
 end
 function is_rearranged_standard(eom::DifferentialEquation)
+    return isequal(getfield.(values(eom.equations), :lhs), highest_derivatives(eom))
+end
+
+"The highest derivative of each variable of `eom` in its equations."
+function highest_derivatives(eom::DifferentialEquation)
     t = get_independent_variables(eom)[1]
-    highest = Num[d(x, t, n) for (x, n) in derivative_orders(eom)]
-    return isequal(getfield.(values(eom.equations), :lhs), highest)
+    return Num[d(x, t, n) for (x, n) in derivative_orders(eom)]
 end
 
 """
@@ -385,9 +389,7 @@ Rearrange `eom` to standard form, with the highest derivative of each variable i
 isolated on the left-hand side. Modifies `eom` in place and returns it.
 """
 function rearrange_standard!(eom::DifferentialEquation)
-    t = get_independent_variables(eom)[1]
-    highest = Num[d(x, t, n) for (x, n) in derivative_orders(eom)]
-    return rearrange!(eom, highest)
+    return rearrange!(eom, highest_derivatives(eom))
 end
 
 """
