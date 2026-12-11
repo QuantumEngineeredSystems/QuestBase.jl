@@ -348,18 +348,17 @@ $(TYPEDSIGNATURES)
 
 The order of the highest slow-time derivative of the harmonic variable `var` in `eom`.
 """
-function derivative_order(eom::HarmonicEquation, var::Num)
-    orders = Int[
-        count_derivatives(node) for eq in eom.equations for
-        node in Symbolics.get_variables(eq.lhs - eq.rhs) if is_derivative_of(node, var)
-    ]
-    return maximum(orders; init=0)
+derivative_order(eom::HarmonicEquation, var::Num) = derivative_orders(eom)[var]
+
+"The order of the highest slow-time derivative of each harmonic variable of `eom`."
+function derivative_orders(eom::HarmonicEquation)
+    return derivative_orders(eom.equations, get_variables(eom))
 end
 
 "The highest slow-time derivative of each variable of `eom`, at least the first."
 function highest_derivatives(eom::HarmonicEquation)
     T = get_independent_variables(eom)[1]
-    return Num[d(u, T, max(derivative_order(eom, u), 1)) for u in get_variables(eom)]
+    return Num[d(u, T, max(n, 1)) for (u, n) in derivative_orders(eom)]
 end
 
 """

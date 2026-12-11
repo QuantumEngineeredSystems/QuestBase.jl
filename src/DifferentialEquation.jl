@@ -299,17 +299,23 @@ $(TYPEDSIGNATURES)
 The order of the highest derivative of `var` in the equations of `diff_eom`.
 """
 function derivative_order(diff_eom::DifferentialEquation, var::Num)
-    orders = Int[
-        count_derivatives(term) for eq in values(diff_eom.equations) for
-        term in Symbolics.get_variables(eq.lhs - eq.rhs) if is_derivative_of(term, var)
-    ]
-    return maximum(orders; init=0)
+    return derivative_orders(diff_eom)[var]
 end
 
-"Whether `term` is a derivative of `var`."
-function is_derivative_of(term, var::Num)
-    is_derivative(term) || return false
-    return isequal(Num(only(arguments(term))), var)
+"The order of the highest derivative of each variable of `diff_eom` in its equations."
+function derivative_orders(diff_eom::DifferentialEquation)
+    return derivative_orders(collect(values(diff_eom.equations)), get_variables(diff_eom))
+end
+
+"The order of the highest derivative of each of `vars` in the equations `eqs`, in one pass."
+function derivative_orders(eqs::Vector{Equation}, vars::Vector{Num})
+    orders = OrderedDict{Num,Int}(x => 0 for x in vars)
+    for eq in eqs, node in Symbolics.get_variables(eq.lhs - eq.rhs)
+        is_derivative(node) || continue
+        x = Num(only(arguments(node)))
+        haskey(orders, x) && (orders[x] = max(orders[x], count_derivatives(node)))
+    end
+    return orders
 end
 
 """
@@ -333,7 +339,7 @@ function is_rearranged_standard(eom::DifferentialEquation, degree::Int)
 end
 function is_rearranged_standard(eom::DifferentialEquation)
     t = get_independent_variables(eom)[1]
-    highest = Num[d(x, t, derivative_order(eom, x)) for x in get_variables(eom)]
+    highest = Num[d(x, t, n) for (x, n) in derivative_orders(eom)]
     return isequal(getfield.(values(eom.equations), :lhs), highest)
 end
 
@@ -380,7 +386,7 @@ isolated on the left-hand side. Modifies `eom` in place and returns it.
 """
 function rearrange_standard!(eom::DifferentialEquation)
     t = get_independent_variables(eom)[1]
-    highest = Num[d(x, t, derivative_order(eom, x)) for x in get_variables(eom)]
+    highest = Num[d(x, t, n) for (x, n) in derivative_orders(eom)]
     return rearrange!(eom, highest)
 end
 
