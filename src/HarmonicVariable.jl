@@ -41,6 +41,16 @@ function kind_label(kind::HarmonicKind)
 end
 
 """
+$(TYPEDSIGNATURES)
+
+Whether a variable of `kind` carries the in-phase part of its harmonic: the cosine
+quadrature ``u`` of ``u \\cos\\omega t + v \\sin\\omega t``, or the real part ``a_r`` of the
+complex amplitude of ``(a_r + i a_i) e^{-i\\omega t}``. Fixing it to zero fixes the phase of
+the harmonic.
+"""
+is_in_phase(kind::HarmonicKind) = kind == CosineQuadrature || kind == RealPart
+
+"""
 $(TYPEDEF)
 
 Holds a variable stored under `symbol` describing the harmonic `ω` of `natural_variable`.

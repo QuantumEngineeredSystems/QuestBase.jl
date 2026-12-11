@@ -14,6 +14,8 @@ using QuestBase:
     LimitCycleFrequency,
     Unassigned,
     kind_label,
+    RealPart,
+    is_in_phase,
     show_ansatz,
     coordinate_transform,
     @eqtest,
@@ -74,6 +76,8 @@ end
 
 @testset "HarmonicKind" begin
     @test kind_label.(instances(HarmonicKind)) == ("u", "v", "a", "Hopf", "Re", "Im", "")
+    @test filter(is_in_phase, collect(instances(HarmonicKind))) ==
+        [CosineQuadrature, RealPart]
     @test HarmonicVariable(declare_variable("z")).kind == Unassigned
     @test show_ansatz(HarmonicVariable(rot_var, "s", SineQuadrature, ω, nat_var)) ==
         "u(T)*sin(ωt)"
