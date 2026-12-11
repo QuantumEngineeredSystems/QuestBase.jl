@@ -73,7 +73,7 @@ end
 end
 
 @testset "HarmonicKind" begin
-    @test kind_label.(instances(HarmonicKind)) == ("u", "v", "a", "Hopf", "")
+    @test kind_label.(instances(HarmonicKind)) == ("u", "v", "a", "Hopf", "Re", "Im", "")
     @test HarmonicVariable(declare_variable("z")).kind == Unassigned
     @test show_ansatz(HarmonicVariable(rot_var, "s", SineQuadrature, ω, nat_var)) ==
         "u(T)*sin(ωt)"
