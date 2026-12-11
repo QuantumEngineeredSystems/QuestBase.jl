@@ -480,9 +480,12 @@ function frequency_match(key::Vector{R}, ω::Vector{R}) where {R}
 end
 
 """
-Coefficients of one target in the spectrum `Σ w e^{i(ν t + φ)}`. With `w = a + ib`, a term
-contributes `Re(w e^{iφ}) = a cos φ - b sin φ` to the constant part and to `cos(ωt)` when
-`ν = ±ω`, and `∓Im(w e^{iφ}) = ∓(a sin φ + b cos φ)` to `sin(ωt)` when `ν = ±ω`.
+Coefficients of one target in the spectrum ``\\sum w e^{i(\\nu t + \\varphi)}``. With
+``w = a + ib``, a term contributes
+``\\mathrm{Re}(w e^{i\\varphi}) = a \\cos\\varphi - b \\sin\\varphi`` to the constant part
+and to ``\\cos\\omega t`` when ``\\nu = \\pm\\omega``, and
+``\\mp\\mathrm{Im}(w e^{i\\varphi}) = \\mp(a \\sin\\varphi + b \\cos\\varphi)`` to
+``\\sin\\omega t`` when ``\\nu = \\pm\\omega``.
 """
 function project_spectrum(
     spectrum::Spectrum{R}, target::DenseTarget{R}, phases::PhaseTable{R}
@@ -705,10 +708,11 @@ end
 Accumulate every harmonic of `problem` into `cosines` and `sines`, keyed by the canonical
 frequency vector.
 
-A spectral term `w e^{i(ν t + φ)}` with `w = a + ib` contributes its real part
-`(a cos φ - b sin φ) cos(νt) - (a sin φ + b cos φ) sin(νt)`. The spectrum of a real
-expression pairs every term with its conjugate, so summing real parts over all terms gives
-the series. Folding `ν < 0` onto `-ν` flips the sign of the sine part.
+A spectral term ``w e^{i(\\nu t + \\varphi)}`` with ``w = a + ib`` contributes its real part
+``(a \\cos\\varphi - b \\sin\\varphi) \\cos\\nu t - (a \\sin\\varphi + b \\cos\\varphi) \\sin\\nu t``.
+The spectrum of a real expression pairs every term with its conjugate, so summing real parts
+over all terms gives the series. Folding ``\\nu < 0`` onto ``-\\nu`` flips the sign of the
+sine part.
 """
 function series!(
     cosines::Dict{Vector{R},DenominatorGroups{R}},

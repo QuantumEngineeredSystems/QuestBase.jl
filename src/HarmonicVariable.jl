@@ -5,7 +5,7 @@ Role of a [`HarmonicVariable`](@ref) in the ansatz of its natural variable.
   variable.
 - `SineQuadrature`: the variable ``v`` multiplying ``\\sin\\omega t`` in a real natural
   variable.
-- `ZeroHarmonic`: the constant part `a`.
+- `ZeroHarmonic`: the constant part ``a``.
 - `LimitCycleFrequency`: the limit-cycle frequency that replaces a gauge-fixed quadrature.
 - `RealPart`: the real part ``a_r`` of the complex amplitude ``a = a_r + i a_i`` of a
   complex natural variable ``a e^{-i\\omega t}``, such as ``\\langle a \\rangle`` of
