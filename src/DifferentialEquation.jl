@@ -7,11 +7,7 @@ the harmonics ansatz needs to be specified using `add_harmonic!`.
 
 Each variable has an equation of its own order and is real or complex. A complex variable
 `@variables a(t)::Complex` is held by its real and imaginary parts `aᵣ(t)` and `aᵢ(t)`,
-which carry the parts of its equation; its harmonics belong to `a`, see
-[`natural_variables`](@ref).
-
-# Fields
-$(TYPEDFIELDS)
+which carry the parts of its equation; its harmonics belong to `a`.
 
 ## Example
 ```julia-repl

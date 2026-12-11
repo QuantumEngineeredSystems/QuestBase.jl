@@ -2,35 +2,11 @@
 $(TYPEDEF)
 
 Holds a set of algebraic equations governing the harmonics of a system of equations of
-motion. The system it was derived from is retained in `source_equations` and is retrievable
-with [`source`](@ref); its type is the type parameter `T` and is retrievable with
-[`source_type`](@ref).
+motion: the `equations` in the harmonic `variables`, with the `parameters`.
 
-Typically `T` is a [`DifferentialEquation`](@ref), but a `HarmonicEquation` can also be
-derived from a
+Typically it is derived from a [`DifferentialEquation`](@ref), but a `HarmonicEquation` can
+also be derived from a
 [`QuantumCumulants.MeanfieldEquations`](https://qojulia.github.io/QuantumCumulants.jl/stable/api/#QuantumCumulants.MeanfieldEquations).
-
-How a force on the natural equations enters the harmonic equations is stored in `forcing`.
-Its column `j` is the response of the equations,
-``-\\partial(\\mathrm{lhs} - \\mathrm{rhs})/\\partial f``, to a force ``f`` added to the
-right-hand side of the natural equation of `variables[j]`, along its ansatz:
-``f \\cos\\omega t``, ``f \\sin\\omega t`` or ``f``. For mean-field equations, the force on
-``\\dot a = \\dots + f`` also enters the equations of the higher moments of `a`. It has no
-columns when the equations were not derived with this force, and it follows the equations
-through [`rearrange!`](@ref) and [`substitute_all`](@ref).
-
-Each natural variable is given by the harmonic variables through `ansatz`, as its Fourier
-series in the fast time. This is the harmonic ansatz itself, unless the harmonic variables
-are averaged ones, such as those of Krylov-Bogoliubov equations beyond first order. For the
-complex average ``\\langle a \\rangle = (a_r + i a_i) e^{-i\\omega t}`` of mean-field
-equations, the cosine and sine coefficients are `aᵣ` and `aᵢ`. A force on the natural
-equations can enter the ansatz directly, as through the near-identity transformation of
-Krylov-Bogoliubov equations. Its response is `ansatz_forcing`: entry `[i, j]` of a natural
-variable is the derivative of its harmonic `ansatz[x][i]` by the force of the column `j` of
-`forcing`.
-
-# Fields
-$(TYPEDFIELDS)
 """
 mutable struct HarmonicEquation{T}
     """A set of equations governing the harmonics."""
@@ -41,12 +17,12 @@ mutable struct HarmonicEquation{T}
     parameters::Vector{Num}
     "The Jacobian of the harmonic equations."
     jacobian::Matrix{Num}
-    "The response of the equations to a force on the natural equations, see above."
-    forcing::Matrix{Num}
-    "Each natural variable by its harmonics, in terms of the harmonic variables, see above."
+    "How a probe enters the equations: column `j` is their derivative by the probe along the ansatz term of `variables[j]`."
+    probe::Matrix{Num}
+    "Each natural variable as a Fourier series in the harmonic variables, e.g. `x => [FourierComponent(ω, u, v)]`."
     ansatz::Dict{Num,Vector{FourierComponent}}
-    "The response of the ansatz to a force on the natural equations, see above."
-    ansatz_forcing::Dict{Num,Matrix{FourierComponent}}
+    "The derivative of `ansatz` by each probe: entry `[i, j]` of the `i`-th component by the `j`-th probe. Zero unless the ansatz is a Krylov-Bogoliubov transformation."
+    ansatz_probe::Dict{Num,Matrix{FourierComponent}}
     "The system of equations of motion the harmonic equations were derived from."
     source_equations::T
 
@@ -63,7 +39,7 @@ mutable struct HarmonicEquation{T}
                 dummy_symbolic_Jacobian(length(variables)),
                 zeros(Num, length(equations), 0),
                 harmonic_ansatz(variables),
-                unforced_ansatz(harmonic_ansatz(variables), 0),
+                unprobed_ansatz(harmonic_ansatz(variables), 0),
                 nat_eq,
             );
             x.parameters=harmonic_parameters(x);
@@ -83,7 +59,7 @@ mutable struct HarmonicEquation{T}
             dummy_symbolic_Jacobian(length(variables)),
             zeros(Num, length(equations), 0),
             harmonic_ansatz(variables),
-            unforced_ansatz(harmonic_ansatz(variables), 0),
+            unprobed_ansatz(harmonic_ansatz(variables), 0),
             source_equations,
         )
     end
@@ -92,9 +68,9 @@ mutable struct HarmonicEquation{T}
         variables::Vector{HarmonicVariable},
         parameters::Vector{Num},
         jacobian::Matrix{Num},
-        forcing::Matrix{Num},
+        probe::Matrix{Num},
         ansatz::Dict{Num,Vector{FourierComponent}},
-        ansatz_forcing::Dict{Num,Matrix{FourierComponent}},
+        ansatz_probe::Dict{Num,Matrix{FourierComponent}},
         source_equations::T,
     ) where {T}
         return new{T}(
@@ -102,9 +78,9 @@ mutable struct HarmonicEquation{T}
             variables,
             parameters,
             jacobian,
-            forcing,
+            probe,
             ansatz,
-            ansatz_forcing,
+            ansatz_probe,
             source_equations,
         )
     end
@@ -135,9 +111,9 @@ end
 """
 $(TYPEDSIGNATURES)
 
-The `ansatz_forcing` of an `ansatz` that no force enters, with `columns` columns.
+The `ansatz_probe` of an `ansatz` that no probe enters, with `columns` columns.
 """
-function unforced_ansatz(ansatz::Dict{Num,Vector{FourierComponent}}, columns::Int)
+function unprobed_ansatz(ansatz::Dict{Num,Vector{FourierComponent}}, columns::Int)
     return Dict(
         x => FourierComponent[
             FourierComponent(c.frequency, Num(0), Num(0)) for c in series, _ in 1:columns
@@ -239,9 +215,9 @@ function Base.copy(eom::HarmonicEquation)
         map(copy, eom.variables),
         copy(eom.parameters),
         copy(eom.jacobian),
-        copy(eom.forcing),
+        copy(eom.probe),
         Dict(x => copy(series) for (x, series) in eom.ansatz),
-        Dict(x => copy(series) for (x, series) in eom.ansatz_forcing),
+        Dict(x => copy(series) for (x, series) in eom.ansatz_probe),
         copy_source(eom.source_equations),
     )
 end
@@ -253,14 +229,14 @@ copy_source(source) = deepcopy(source)
 function substitute_all(eom::HarmonicEquation, rules::Union{Dict,Pair})::HarmonicEquation
     new_eom = copy(eom)
     new_eom.equations = expand_derivatives.(substitute_all(eom.equations, rules))
-    new_eom.forcing = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.forcing]
+    new_eom.probe = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.probe]
     new_eom.ansatz = Dict(
         x => FourierComponent[substitute_all(c, rules) for c in series] for
         (x, series) in eom.ansatz
     )
-    new_eom.ansatz_forcing = Dict(
+    new_eom.ansatz_probe = Dict(
         x => FourierComponent[substitute_all(c, rules) for c in series] for
-        (x, series) in eom.ansatz_forcing
+        (x, series) in eom.ansatz_probe
     )
     return new_eom
 end
@@ -310,17 +286,17 @@ left-hand sides.
 """
 function rearrange!(eom::HarmonicEquation, new_rhs::Vector{Num})
     # the equations are linear in `new_rhs`, `A ẋ + r = 0`, and solve to `ẋ = -A⁻¹ r`. A force
-    # turns `r` into `r - F f`, so that the forcing `F` turns into `-A⁻¹ F`
+    # turns `r` into `r - F f`, so that the probe `F` turns into `-A⁻¹ F`
     still = Dict{Num,Num}(x => 0 for x in new_rhs)
     homogeneous = Num[
         eq.lhs - eq.rhs - Num(substitute_all(unwrap(eq.lhs - eq.rhs), still)) for
         eq in eom.equations
     ]
-    columns = map(axes(eom.forcing, 2)) do j
-        forced = Equation[h - F ~ 0 for (h, F) in zip(homogeneous, eom.forcing[:, j])]
+    columns = map(axes(eom.probe, 2)) do j
+        forced = Equation[h - F ~ 0 for (h, F) in zip(homogeneous, eom.probe[:, j])]
         return -solve_linear_system(forced, new_rhs)
     end
-    eom.forcing = Num[
+    eom.probe = Num[
         columns[j][i] for i in eachindex(eom.equations), j in eachindex(columns)
     ]
     eom.equations = solve_linear_system(eom.equations, new_rhs) .~ new_rhs
