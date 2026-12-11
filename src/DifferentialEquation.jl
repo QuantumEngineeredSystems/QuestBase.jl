@@ -5,12 +5,10 @@ Holds differential equation(s) of motion and a set of harmonics to expand each v
 This is the primary input for `HarmonicBalance.jl`. After inputting the equations,
 the harmonics ansatz needs to be specified using `add_harmonic!`.
 
-Each variable has an equation of its own order, any order, and is real or complex. A
-complex variable `a`, declared as `@variables a(t)::Complex`, is held by its real and
-imaginary parts `aᵣ(t)` and `aᵢ(t)`, which replace `real(a)` and `imag(a)` everywhere and
-carry the real and imaginary parts of its equation. `complex_variables` assigns them to `a`.
-The equations are those of the real variables and the parts; the harmonics are those of the
-natural variables, the real variables and `a`, see [`natural_variables`](@ref).
+Each variable has an equation of its own order and is real or complex. A complex variable
+`@variables a(t)::Complex` is held by its real and imaginary parts `aᵣ(t)` and `aᵢ(t)`,
+which carry the parts of its equation; its harmonics belong to `a`, see
+[`natural_variables`](@ref).
 
 # Fields
 $(TYPEDFIELDS)
@@ -39,9 +37,9 @@ julia> DifferentialEquation(d(a,t) ~ -im * ω0 * a - κ/2 * a - im * k * conj(a)
 mutable struct DifferentialEquation
     """Assigns to each variable an equation of motion."""
     equations::OrderedDict{Num,Equation}
-    """Assigns to each natural variable, a real variable or a complex variable, a set of harmonics."""
+    """Assigns to each natural variable a set of harmonics."""
     harmonics::OrderedDict{Num,OrderedSet{Num}}
-    """Assigns to each complex variable its real and imaginary parts, see above."""
+    """Assigns to each complex variable its real and imaginary parts."""
     complex_variables::OrderedDict{Num,Tuple{Num,Num}}
 
     function DifferentialEquation(eqs)
@@ -100,10 +98,8 @@ end
 """
 $(TYPEDSIGNATURES)
 
-The system of the equations `eqs` of the variables `vars`, real or complex. The equation of a
-complex variable, such as `d(a, t) ~ -im * Δ * a + F`, holds its real and imaginary parts, as
-does that of a real variable that involves complex ones, such as `g * conj(a) * a`; the
-imaginary part of the latter must vanish.
+The system of the equations `eqs` of the variables `vars`, real or complex. The equation of
+a real variable must be real, e.g. `g * conj(a) * a`.
 """
 function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
     length(eqs) == length(vars) ||
@@ -218,17 +214,18 @@ Symbolics.get_variables(diff_eom::DifferentialEquation)::Vector{Num} =
 """
 $(TYPEDSIGNATURES)
 
-The natural variables of `diff_eom`, which carry its harmonics: each real variable, and each
-complex variable `a` in place of its parts `aᵣ` and `aᵢ`.
+The variables of `diff_eom` that carry harmonics: each real variable, and each complex
+variable in place of its parts.
+
+See also [`parts`](@ref).
 """
 natural_variables(diff_eom::DifferentialEquation) = collect(keys(diff_eom.harmonics))
 
 """
 $(TYPEDSIGNATURES)
 
-The variables of `diff_eom` that hold the natural variable `x`, whose equations are its
-equation: the real and imaginary parts `aᵣ` and `aᵢ` of a complex variable `a`, or `x`
-itself.
+The variables of `diff_eom` whose equations make up that of the natural variable `x`:
+`[aᵣ, aᵢ]` for a complex variable `a`, `[x]` for a real one.
 """
 function parts(diff_eom::DifferentialEquation, x::Num)
     haskey(diff_eom.complex_variables, x) && return collect(diff_eom.complex_variables[x])
@@ -304,7 +301,7 @@ end
 $(TYPEDSIGNATURES)
 
 Add the harmonic `ω` to the complex variable `var` of `diff_eom`, as the term
-`(u + i v) e^{-iωt}` of its harmonic ansatz.
+``(u + i v) e^{-i\\omega t}`` of its harmonic ansatz.
 """
 function add_harmonic!(diff_eom::DifferentialEquation, var::Complex{Num}, ω)
     natural = natural_variable(var)
@@ -327,7 +324,7 @@ function derivative_orders(diff_eom::DifferentialEquation)
     return derivative_orders(collect(values(diff_eom.equations)), get_variables(diff_eom))
 end
 
-"The order of the highest derivative of each of `vars` in the equations `eqs`, in one pass."
+"The order of the highest derivative of each of `vars` in the equations `eqs`."
 function derivative_orders(eqs::Vector{Equation}, vars::Vector{Num})
     orders = OrderedDict{Num,Int}(x => 0 for x in vars)
     for eq in eqs, node in Symbolics.get_variables(eq.lhs - eq.rhs)

@@ -11,21 +11,23 @@ derived from a
 [`QuantumCumulants.MeanfieldEquations`](https://qojulia.github.io/QuantumCumulants.jl/stable/api/#QuantumCumulants.MeanfieldEquations).
 
 How a force on the natural equations enters the harmonic equations is stored in `forcing`.
-Its column `j` is the response of the equations, `-∂(lhs - rhs)/∂f`, to a force `f` added to
-the right-hand side of the natural equation of `variables[j]`, along its ansatz: `f cos(ωt)`,
-`f sin(ωt)` or `f`. For mean-field equations, the force on `ȧ = … + f` also enters the
-equations of the higher moments of `a`. It has no
+Its column `j` is the response of the equations,
+``-\\partial(\\mathrm{lhs} - \\mathrm{rhs})/\\partial f``, to a force ``f`` added to the
+right-hand side of the natural equation of `variables[j]`, along its ansatz:
+``f \\cos\\omega t``, ``f \\sin\\omega t`` or ``f``. For mean-field equations, the force on
+``\\dot a = \\dots + f`` also enters the equations of the higher moments of `a`. It has no
 columns when the equations were not derived with this force, and it follows the equations
 through [`rearrange!`](@ref) and [`substitute_all`](@ref).
 
 Each natural variable is given by the harmonic variables through `ansatz`, as its Fourier
 series in the fast time. This is the harmonic ansatz itself, unless the harmonic variables
 are averaged ones, such as those of Krylov-Bogoliubov equations beyond first order. For the
-complex average `⟨a⟩ = (aᵣ + i aᵢ) e^{-iωt}` of mean-field equations, the cosine and sine
-coefficients are `aᵣ` and `aᵢ`. A force on the natural equations can enter the ansatz
-directly, as through the near-identity transformation of Krylov-Bogoliubov equations. Its
-response is `ansatz_forcing`: entry `[i, j]` of a natural variable is the derivative of its
-harmonic `ansatz[x][i]` by the force of the column `j` of `forcing`.
+complex average ``\\langle a \\rangle = (a_r + i a_i) e^{-i\\omega t}`` of mean-field
+equations, the cosine and sine coefficients are `aᵣ` and `aᵢ`. A force on the natural
+equations can enter the ansatz directly, as through the near-identity transformation of
+Krylov-Bogoliubov equations. Its response is `ansatz_forcing`: entry `[i, j]` of a natural
+variable is the derivative of its harmonic `ansatz[x][i]` by the force of the column `j` of
+`forcing`.
 
 # Fields
 $(TYPEDFIELDS)

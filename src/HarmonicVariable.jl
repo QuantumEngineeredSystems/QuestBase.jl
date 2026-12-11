@@ -1,14 +1,17 @@
 """
 Role of a [`HarmonicVariable`](@ref) in the ansatz of its natural variable.
 
-- `CosineQuadrature`: the variable `u` multiplying `cos(ωt)` in a real natural variable.
-- `SineQuadrature`: the variable `v` multiplying `sin(ωt)` in a real natural variable.
+- `CosineQuadrature`: the variable ``u`` multiplying ``\\cos\\omega t`` in a real natural
+  variable.
+- `SineQuadrature`: the variable ``v`` multiplying ``\\sin\\omega t`` in a real natural
+  variable.
 - `ZeroHarmonic`: the constant part `a`.
 - `LimitCycleFrequency`: the limit-cycle frequency that replaces a gauge-fixed quadrature.
-- `RealPart`: the real part `aᵣ` of the complex amplitude `a = aᵣ + i aᵢ` of a complex
-  natural variable `a e^{-iωt}`, such as `⟨a⟩` of mean-field equations in the frame `ω`.
-  When the frame frequency is unknown, `ω` is a symbol for it that is not a parameter.
-- `ImaginaryPart`: the imaginary part `aᵢ` of such a complex amplitude.
+- `RealPart`: the real part ``a_r`` of the complex amplitude ``a = a_r + i a_i`` of a
+  complex natural variable ``a e^{-i\\omega t}``, such as ``\\langle a \\rangle`` of
+  mean-field equations in the frame ``\\omega``. When the frame frequency is unknown,
+  ``\\omega`` is a symbol for it that is not a parameter.
+- `ImaginaryPart`: the imaginary part ``a_i`` of such a complex amplitude.
 - `Unassigned`: a bare symbol outside any harmonic ansatz.
 """
 @enum HarmonicKind begin
