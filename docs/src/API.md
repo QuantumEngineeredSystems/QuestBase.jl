@@ -19,9 +19,14 @@ QuestBase.rearrange_standard(::QuestBase.DifferentialEquation)
 QuestBase.rearrange_standard!(::QuestBase.DifferentialEquation)
 QuestBase.rearrange!
 QuestBase.is_rearranged_standard
+QuestBase.derivative_order
+QuestBase.derivative_orders
 QuestBase.get_equations
 QuestBase.get_independent_variables(::QuestBase.DifferentialEquation)
 QuestBase.get_variables(::QuestBase.DifferentialEquation)
+QuestBase.natural_variables
+QuestBase.natural_variable
+QuestBase.parts
 ```
 
 ### Harmonics
@@ -45,6 +50,7 @@ QuestBase.rearrange_standard(::QuestBase.HarmonicEquation)
 QuestBase.rearrange_standard!(::QuestBase.HarmonicEquation)
 QuestBase.rearrange
 QuestBase.is_rearranged
+QuestBase.substitute_all
 ```
 
 ## Symbolic Utilities

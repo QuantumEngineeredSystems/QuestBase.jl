@@ -1,14 +1,17 @@
 """
 Role of a [`HarmonicVariable`](@ref) in the ansatz of its natural variable.
 
-- `CosineQuadrature`: the variable `u` multiplying `cos(ωt)` in a real natural variable.
-- `SineQuadrature`: the variable `v` multiplying `sin(ωt)` in a real natural variable.
-- `ZeroHarmonic`: the constant part `a`.
+- `CosineQuadrature`: the variable ``u`` multiplying ``\\cos\\omega t`` in a real natural
+  variable.
+- `SineQuadrature`: the variable ``v`` multiplying ``\\sin\\omega t`` in a real natural
+  variable.
+- `ZeroHarmonic`: the constant part ``a``.
 - `LimitCycleFrequency`: the limit-cycle frequency that replaces a gauge-fixed quadrature.
-- `RealPart`: the real part `aᵣ` of the complex amplitude `a = aᵣ + i aᵢ` of a complex
-  natural variable `a e^{-iωt}`, such as `⟨a⟩` of mean-field equations in the frame `ω`.
-  When the frame frequency is unknown, `ω` is a symbol for it that is not a parameter.
-- `ImaginaryPart`: the imaginary part `aᵢ` of such a complex amplitude.
+- `RealPart`: the real part ``a_r`` of the complex amplitude ``a = a_r + i a_i`` of a
+  complex natural variable ``a e^{-i\\omega t}``, such as ``\\langle a \\rangle`` of
+  mean-field equations in the frame ``\\omega``. When the frame frequency is unknown,
+  ``\\omega`` is a symbol for it that is not a parameter.
+- `ImaginaryPart`: the imaginary part ``a_i`` of such a complex amplitude.
 - `Unassigned`: a bare symbol outside any harmonic ansatz.
 """
 @enum HarmonicKind begin
@@ -94,11 +97,40 @@ end
 
 """Gives the relation between `var` and the underlying natural variable."""
 function show_ansatz(var::HarmonicVariable)
+    if var.kind == ImaginaryPart
+        t = only(arguments(unwrap(var.natural_variable)))
+        return "i " * string(var.symbol) * "*exp(-i" * string(var.ω) * string(t) * ")"
+    end
     var.kind in (CosineQuadrature, SineQuadrature) || return string(var.symbol)
     t = arguments(unwrap(var.natural_variable))
     t = length(t) == 1 ? string(t[1]) : error("more than 1 independent variable")
     trig = var.kind == CosineQuadrature ? "cos" : "sin"
     return string(var.symbol) * "*" * trig * "(" * string(var.ω) * t * ")"
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+The index in `variables` of the imaginary part of the complex amplitude whose real part is
+`real`: the `ImaginaryPart` of the same natural variable and frequency.
+"""
+function imaginary_partner(variables::Vector{HarmonicVariable}, real::HarmonicVariable)
+    i = findfirst(variables) do hv
+        return hv.kind == ImaginaryPart &&
+               isequal(hv.natural_variable, real.natural_variable) &&
+               isequal(hv.ω, real.ω)
+    end
+    isnothing(i) &&
+        throw(ArgumentError("The real part $(real.name) has no imaginary part."))
+    return i
+end
+
+"The term `(u + i v) e^{-iωt}` of the complex amplitude `u + i v` of a complex variable."
+function show_ansatz(u::HarmonicVariable, v::HarmonicVariable)
+    t = only(arguments(unwrap(u.natural_variable)))
+    amplitude = "(" * string(u.symbol) * " + i " * string(v.symbol) * ")"
+    isequal(u.ω, 0) && return amplitude
+    return amplitude * "*exp(-i" * string(u.ω) * string(t) * ")"
 end
 
 Base.display(var::HarmonicVariable) = display(var.name)

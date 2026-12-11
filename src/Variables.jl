@@ -3,6 +3,7 @@ function d(f::Num, x::Num, deg=1)::Num
     return isequal(deg, 0) ? f : (Differential(x)^deg)(f)
 end
 d(funcs::Vector{Num}, x::Num, deg=1) = Num[d(f, x, deg) for f in funcs]
+d(f::Complex{Num}, x::Num, deg=1) = Complex(d(f.re, x, deg), d(f.im, x, deg))
 
 """
 The symtype `Symbolics.@variables f(t)` gives its variable. Spelled out in full because

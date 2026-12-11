@@ -4,6 +4,9 @@ using Symbolics
 using OrderedCollections
 using QuestBase:
     d,
+    derivative_order,
+    natural_variable,
+    natural_variables,
     DifferentialEquation,
     @eqtest,
     get_variables,
@@ -141,4 +144,64 @@ end
 
     # Test invalid equation format
     @test_throws ArgumentError DifferentialEquation([d(x, t, 2) ~ F * cos(ω * t)], [x, y])
+end
+
+@testset "complex and first-order variables" begin
+    @variables t Δ κ g F γ ω0 ω
+    @variables a(t)::Complex x(t)
+    # a cavity a, complex and of first order, drives a mechanical x, real and of second order
+    eqs = [
+        d(a, t) ~ -im * Δ * a - κ / 2 * a - im * g * a * x + F,
+        d(x, t, 2) + γ * d(x, t) + ω0^2 * x ~ g * conj(a) * a,
+    ]
+    diff_eq = DifferentialEquation(eqs, [a, x])
+    aᵣ, aᵢ = only(values(diff_eq.complex_variables))
+    @test isequal(get_variables(diff_eq), [aᵣ, aᵢ, x])
+    @eqtest diff_eq.equations[aᵣ].rhs == F + Δ * aᵢ - κ / 2 * aᵣ + g * aᵢ * x
+    @eqtest diff_eq.equations[x].rhs == g * aᵣ^2 + g * aᵢ^2
+
+    # each variable in standard form for its highest order in the system
+    @test [derivative_order(diff_eq, v) for v in get_variables(diff_eq)] == [1, 1, 2]
+    @test isequal(
+        [eq.lhs for eq in values(rearrange_standard(diff_eq).equations)],
+        [d(aᵣ, t), d(aᵢ, t), d(x, t, 2)],
+    )
+    @test is_rearranged_standard(rearrange_standard(diff_eq))
+
+    # a complex variable carries its harmonics as a natural variable, not by its parts
+    natural = natural_variable(a)
+    @test isequal(natural_variables(diff_eq), [natural, x])
+    add_harmonic!(diff_eq, a, ω)
+    @test isequal(collect(diff_eq.harmonics[natural]), [ω])
+    @test_throws ArgumentError add_harmonic!(diff_eq, aᵣ, ω)
+    @test isequal(copy(diff_eq).complex_variables, diff_eq.complex_variables)
+
+    # a real variable cannot have an imaginary equation
+    @test_throws ArgumentError DifferentialEquation([d(x, t) ~ im * x], [x])
+
+    # the parts of a complex variable carry its derivatives of any order
+    jerk = DifferentialEquation(d(a, t, 3) ~ -im * a, a)
+    @test derivative_order(jerk, aᵣ) == 3
+    @test isequal(
+        [eq.lhs for eq in values(rearrange_standard(jerk).equations)],
+        [d(aᵣ, t, 3), d(aᵢ, t, 3)],
+    )
+
+    # the order of a variable counts its derivatives in every equation, such as in the
+    # Schrödinger form, whose real part holds the derivative of the imaginary part
+    schrodinger = rearrange_standard(DifferentialEquation(im * d(a, t) ~ Δ * a, a))
+    @test isequal([eq.lhs for eq in values(schrodinger.equations)], [d(aᵣ, t), d(aᵢ, t)])
+    @eqtest schrodinger.equations[aᵣ].rhs == Δ * aᵢ
+    crossed = DifferentialEquation([d(y, t, 2) + x ~ 0, d(x, t, 2) + y ~ 0], [x, y])
+    @test isequal(
+        [eq.lhs for eq in values(rearrange_standard(crossed).equations)],
+        [d(x, t, 2), d(y, t, 2)],
+    )
+
+    # a real force written with complex exponentials is real
+    coupled = [
+        d(x, t, 2) + x ~ g * (exp(im * ω * t) * a + exp(-im * ω * t) * conj(a)),
+        d(a, t) ~ -im * Δ * a,
+    ]
+    @test haskey(DifferentialEquation(coupled, [x, a]).equations, x)
 end
