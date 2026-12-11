@@ -125,8 +125,12 @@ function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
         end
     end
     for (eq, var) in zip(split, vars)
-        # folding evaluates the constants the split leaves, such as `exp(0)` from `exp(-iωt)`
-        real_parts = Equation[Symbolics.substitute(e, rules; fold=Val(true)) for e in eq]
+        # folding evaluates the constants the split leaves, such as `exp(0)` from `exp(-iωt)`,
+        # and the parity of cosine and sine those of `exp(-iωt)`, such as `sin(-ωt)`
+        real_parts = map(eq) do e
+            folded = Symbolics.substitute(e, rules; fold=Val(true))
+            return trig_parity(folded.lhs) ~ trig_parity(folded.rhs)
+        end
         if var isa Complex{Num} && !isequal(var.im, 0)
             length(real_parts) == 2 || throw(
                 ArgumentError("The equation of the complex variable $var is real: $eq.")
@@ -154,6 +158,18 @@ function DifferentialEquation(eqs::AbstractVector, vars::AbstractVector)
 end
 
 DifferentialEquation(eq, var::Complex{Num}) = DifferentialEquation([eq], [var])
+
+"`expr` with cosines and sines of negative arguments, such as `sin(-ωt)`, made even and odd."
+function trig_parity(expr)
+    flip = Postwalk() do x
+        iscall(x) && operation(x) in (cos, sin) || return x
+        arg = only(arguments(x))
+        iscall(arg) && operation(arg) === (*) || return x
+        any(a -> (v=unwrap_const(a); v isa Real && v < 0), arguments(arg)) || return x
+        return operation(x) === cos ? cos(-arg) : -sin(-arg)
+    end
+    return wrap(flip(unwrap(expr)))
+end
 
 "The real and imaginary parts of an equation, or only its real part if it is real."
 complex_equation(eq::Equation) = Equation[eq]
@@ -280,14 +296,12 @@ end
 """
 $(TYPEDSIGNATURES)
 
-The order of the highest derivative of `var` in its equation in `diff_eom`.
+The order of the highest derivative of `var` in the equations of `diff_eom`.
 """
 function derivative_order(diff_eom::DifferentialEquation, var::Num)
-    eq = diff_eom.equations[var]
-    terms = Symbolics.get_variables(eq.lhs - eq.rhs)
     orders = Int[
-        count_derivatives(term) for
-        term in terms if isequal(Num(term), var) || is_derivative_of(term, var)
+        count_derivatives(term) for eq in values(diff_eom.equations) for
+        term in Symbolics.get_variables(eq.lhs - eq.rhs) if is_derivative_of(term, var)
     ]
     return maximum(orders; init=0)
 end
@@ -310,7 +324,7 @@ $(TYPEDSIGNATURES)
 
 Checks if the differential equations in `eom` are arranged in standard form, where the highest
 derivative of each variable appears isolated on the left-hand side: the derivative of order
-`degree` for every variable, or without `degree` that of the order of its own equation.
+`degree` for every variable, or without `degree` that of its highest order in the system.
 """
 function is_rearranged_standard(eom::DifferentialEquation, degree::Int)
     tvar = get_independent_variables(eom)[1]
@@ -349,7 +363,7 @@ $(TYPEDSIGNATURES)
 
 Rearrange `eom` to standard form, where the highest derivative of each variable appears
 isolated on the left-hand side: the derivative of order `degree` for every variable, or
-without `degree` that of the order of its own equation. Modifies `eom` in place and
+without `degree` that of its highest order in the system. Modifies `eom` in place and
 returns it.
 """
 function rearrange_standard!(eom::DifferentialEquation, degree::Int)
@@ -361,8 +375,8 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Rearrange `eom` to standard form, with the highest derivative of each variable, of the order
-of its equation, isolated on the left-hand side. Modifies `eom` in place and returns it.
+Rearrange `eom` to standard form, with the highest derivative of each variable in the system
+isolated on the left-hand side. Modifies `eom` in place and returns it.
 """
 function rearrange_standard!(eom::DifferentialEquation)
     t = get_independent_variables(eom)[1]

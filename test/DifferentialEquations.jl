@@ -158,7 +158,7 @@ end
     @eqtest diff_eq.equations[aᵣ].rhs == F + Δ * aᵢ - κ / 2 * aᵣ + g * aᵢ * x
     @eqtest diff_eq.equations[x].rhs == g * aᵣ^2 + g * aᵢ^2
 
-    # each variable in standard form for the order of its own equation
+    # each variable in standard form for its highest order in the system
     @test [derivative_order(diff_eq, v) for v in get_variables(diff_eq)] == [1, 1, 2]
     @test isequal(
         [eq.lhs for eq in values(rearrange_standard(diff_eq).equations)],
@@ -182,4 +182,22 @@ end
         [eq.lhs for eq in values(rearrange_standard(jerk).equations)],
         [d(aᵣ, t, 3), d(aᵢ, t, 3)],
     )
+
+    # the order of a variable counts its derivatives in every equation, such as in the
+    # Schrödinger form, whose real part holds the derivative of the imaginary part
+    schrodinger = rearrange_standard(DifferentialEquation(im * d(a, t) ~ Δ * a, a))
+    @test isequal([eq.lhs for eq in values(schrodinger.equations)], [d(aᵣ, t), d(aᵢ, t)])
+    @eqtest schrodinger.equations[aᵣ].rhs == Δ * aᵢ
+    crossed = DifferentialEquation([d(y, t, 2) + x ~ 0, d(x, t, 2) + y ~ 0], [x, y])
+    @test isequal(
+        [eq.lhs for eq in values(rearrange_standard(crossed).equations)],
+        [d(x, t, 2), d(y, t, 2)],
+    )
+
+    # a real force written with complex exponentials is real
+    coupled = [
+        d(x, t, 2) + x ~ g * (exp(im * ω * t) * a + exp(-im * ω * t) * conj(a)),
+        d(a, t) ~ -im * Δ * a,
+    ]
+    @test haskey(DifferentialEquation(coupled, [x, a]).equations, x)
 end
