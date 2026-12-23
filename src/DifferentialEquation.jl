@@ -185,7 +185,8 @@ function Base.copy(diff_eq::DifferentialEquation)
         var => copy(harmonics) for (var, harmonics) in diff_eq.harmonics
     )
     new_eq.complex_variables = copy(diff_eq.complex_variables)
-    new_eq.probe = isnothing(diff_eq.probe) ? nothing : copy(diff_eq.probe)
+    probe = diff_eq.probe
+    new_eq.probe = isnothing(probe) ? nothing : copy(probe)
     return new_eq
 end
 
