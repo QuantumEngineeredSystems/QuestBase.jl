@@ -237,7 +237,7 @@ function substitute_all(eom::HarmonicEquation, rules::Union{Dict,Pair})::Harmoni
     new_eom = copy(eom)
     new_eom.equations = expand_derivatives.(substitute_all(eom.equations, rules))
     new_eom.probe = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.probe]
-    new_eom.last_order = substitute_all(eom.last_order, rules)
+    new_eom.last_order = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.last_order]
     new_eom.ansatz = Dict(
         x => FourierComponent[substitute_all(c, rules) for c in series] for
         (x, series) in eom.ansatz
