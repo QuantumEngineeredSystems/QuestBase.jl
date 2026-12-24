@@ -37,12 +37,15 @@ mutable struct DifferentialEquation
     harmonics::OrderedDict{Num,OrderedSet{Num}}
     """Assigns to each complex variable its real and imaginary parts."""
     complex_variables::OrderedDict{Num,Tuple{Num,Num}}
+    """Optional linear coupling matrix mapping per-variable probes to each equation's RHS."""
+    probe::Union{Nothing,Matrix{Num}}
 
     function DifferentialEquation(eqs)
         return new(
             eqs,
             OrderedDict(var => OrderedSet() for var in keys(eqs)),
             OrderedDict{Num,Tuple{Num,Num}}(),
+            nothing,
         )
     end
 
@@ -51,6 +54,7 @@ mutable struct DifferentialEquation
             OrderedDict{Num,Equation}(),
             OrderedDict{Num,OrderedSet{Num}}(),
             OrderedDict{Num,Tuple{Num,Num}}(),
+            nothing,
         )
     end
 
@@ -181,6 +185,8 @@ function Base.copy(diff_eq::DifferentialEquation)
         var => copy(harmonics) for (var, harmonics) in diff_eq.harmonics
     )
     new_eq.complex_variables = copy(diff_eq.complex_variables)
+    probe = diff_eq.probe
+    new_eq.probe = isnothing(probe) ? nothing : copy(probe)
     return new_eq
 end
 
