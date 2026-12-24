@@ -23,6 +23,8 @@ mutable struct HarmonicEquation{T}
     ansatz::Dict{Num,Vector{FourierComponent}}
     "The derivative of `ansatz` by each probe: entry `[i, j]` of the `i`-th component by the `j`-th probe. Zero unless the ansatz is a Krylov-Bogoliubov transformation."
     ansatz_probe::Dict{Num,Matrix{FourierComponent}}
+    "The highest-order correction term of a truncated averaged flow (empty if none)."
+    last_order::Vector{Num}
     "The system of equations of motion the harmonic equations were derived from."
     source_equations::T
 
@@ -40,6 +42,7 @@ mutable struct HarmonicEquation{T}
                 zeros(Num, length(equations), 0),
                 harmonic_ansatz(variables),
                 unprobed_ansatz(harmonic_ansatz(variables), 0),
+                Num[],
                 nat_eq,
             );
             x.parameters=harmonic_parameters(x);
@@ -60,6 +63,7 @@ mutable struct HarmonicEquation{T}
             zeros(Num, length(equations), 0),
             harmonic_ansatz(variables),
             unprobed_ansatz(harmonic_ansatz(variables), 0),
+            Num[],
             source_equations,
         )
     end
@@ -72,6 +76,7 @@ mutable struct HarmonicEquation{T}
         ansatz::Dict{Num,Vector{FourierComponent}},
         ansatz_probe::Dict{Num,Matrix{FourierComponent}},
         source_equations::T,
+        last_order::Vector{Num}=Num[],
     ) where {T}
         return new{T}(
             equations,
@@ -81,6 +86,7 @@ mutable struct HarmonicEquation{T}
             probe,
             ansatz,
             ansatz_probe,
+            last_order,
             source_equations,
         )
     end
@@ -219,6 +225,7 @@ function Base.copy(eom::HarmonicEquation)
         Dict(x => copy(series) for (x, series) in eom.ansatz),
         Dict(x => copy(series) for (x, series) in eom.ansatz_probe),
         copy_source(eom.source_equations),
+        copy(eom.last_order),
     )
 end
 
@@ -230,6 +237,7 @@ function substitute_all(eom::HarmonicEquation, rules::Union{Dict,Pair})::Harmoni
     new_eom = copy(eom)
     new_eom.equations = expand_derivatives.(substitute_all(eom.equations, rules))
     new_eom.probe = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.probe]
+    new_eom.last_order = Num[Num(substitute_all(unwrap(f), rules)) for f in eom.last_order]
     new_eom.ansatz = Dict(
         x => FourierComponent[substitute_all(c, rules) for c in series] for
         (x, series) in eom.ansatz
