@@ -143,8 +143,12 @@ function show_ansatz(u::HarmonicVariable, v::HarmonicVariable)
     return amplitude * "*exp(-i" * string(u.ω) * string(t) * ")"
 end
 
-Base.show(io::IO, ::MIME"text/plain", var::HarmonicVariable) = print(io, var.name)
+"""
+$(TYPEDSIGNATURES)
 
+Return the harmonic ansatz contribution of `new_var` with frequency `ω`, time `t`, and kind
+`kind` (`CosineQuadrature`, `SineQuadrature`, or `ZeroHarmonic`).
+"""
 function coordinate_transform(new_var::Num, ω::Num, t::Num, kind::HarmonicKind)
     kind == CosineQuadrature && return new_var * cos(ω * t)
     kind == SineQuadrature && return new_var * sin(ω * t)

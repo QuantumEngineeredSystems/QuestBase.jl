@@ -201,10 +201,24 @@ end
 number_value(value::Real) = value
 number_value(value::Rational) = isone(denominator(value)) ? numerator(value) : value
 
-"Build a `SymbolicUtils.ACDict` from parallel `(keyhashes, keys, vals)` arrays, sorting in-place if needed."
+"""
+$(TYPEDSIGNATURES)
+
+Build a `SymbolicUtils.ACDict` from parallel `(kh, ks, vs)` arrays of key hashes, keys, and
+values, sorting all three arrays in-place by ascending hash if needed. All three vectors must
+have equal length, `kh[i] == hash(ks[i])`, keys must be unique, and the returned dictionary
+aliases the passed arrays.
+"""
 function build_sorted_acdict!(
     kh::Vector{UInt}, ks::Vector{SymbolicNode}, vs::Vector{Number}
 )
+    if !(length(kh) == length(ks) == length(vs))
+        throw(
+            DimensionMismatch(
+                "Expected equal lengths for key hashes ($(length(kh))), keys ($(length(ks))), and values ($(length(vs))).",
+            ),
+        )
+    end
     if length(kh) > 1 && !issorted(kh)
         _sort_vecdict_arrays!(kh, ks, vs)
     end
@@ -548,7 +562,6 @@ Return true if `x` is a polynomial in `vars` and their derivatives, i.e. if it h
 """
 is_polynomial(x, vars) = isempty(nonpolynomial_terms(x, vars))
 
-"Return true if `x` is one of `vars` or contains one of them as a subexpression."
 @inline _in_vars(x::SymbolicNode, vars::Set{SymbolicNode})::Bool = x in vars
 @inline _in_vars(x::SymbolicNode, vars::Dict{SymbolicNode,Int})::Bool = haskey(vars, x)
 @inline function _in_vars(x, vars::AbstractSet)::Bool
@@ -564,6 +577,7 @@ end
     end
     return false
 end
+"Return true if `x` is one of `vars` or contains one of them as a subexpression."
 contains_variable(x, vars)::Bool = _in_vars(x, vars)
 function contains_variable(x::SymbolicNode, vars)::Bool
     _in_vars(x, vars) && return true

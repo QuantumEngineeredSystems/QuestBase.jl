@@ -92,6 +92,14 @@ mutable struct HarmonicEquation{T}
     end
 end
 
+"""
+$(TYPEDSIGNATURES)
+
+Construct a `HarmonicEquation` with explicit keyword fields. When `parameters` is `nothing`
+(the default), parameters are inferred from `equations` and `variables`; pass `parameters=Num[]`
+to specify an empty parameter list explicitly. `ansatz` and `ansatz_probe` default from
+`variables` and `size(probe, 2)`.
+"""
 function HarmonicEquation(
     equations::Vector{Equation},
     variables::Vector{HarmonicVariable};
@@ -281,7 +289,7 @@ end
 copy_source(source::DifferentialEquation) = copy(source)
 copy_source(source) = deepcopy(source)
 
-"Apply `rules` to the equations, probes, last-order terms, and ansatz of `eom`."
+"Apply `rules` to the equations, probes, last-order terms, ansatz, and ansatz probes of `eom`."
 function substitute_all(eom::HarmonicEquation, rules::_RuleCollection)::HarmonicEquation
     new_eom = copy(eom)
     new_eom.equations = expand_derivatives.(substitute_all(eom.equations, rules))

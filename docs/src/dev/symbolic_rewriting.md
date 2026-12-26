@@ -18,7 +18,7 @@ expressions (5 to 50 nodes). The rules lost in every case:
 The exponential rewrites themselves have since been removed. Trigonometric reduction and
 Fourier projection are now a single spectral pass (`src/Symbolics/harmonic_projection.jl`),
 and linear solves run in a pure-Julia sparse integer polynomial ring (`src/Symbolics/sparse_poly.jl`,
-`src/Symbolics/linear_solve.jl`).
+`src/Symbolics/ring_conversion.jl`, `src/Symbolics/linear_solve.jl`).
 Neither is a tree rewrite.
 
 ## Why It's Slower

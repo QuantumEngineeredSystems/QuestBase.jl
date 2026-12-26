@@ -365,8 +365,7 @@ function _from_ring_plain(
         kh[i] = hash(mon)::UInt
         vs[i] = _narrow_int(polynomial.coeffs[i])
     end
-    _sort_vecdict_arrays!(kh, ks, vs)
-    ad = SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs)
+    ad = build_sorted_acdict!(kh, ks, vs)
     return Num(SymbolicUtils.Add{NUM_VARTYPE}(const_coeff, ad; type=Real))
 end
 
