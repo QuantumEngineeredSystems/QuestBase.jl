@@ -63,6 +63,23 @@ function fraction_free_linear_solve(equations, variables)
 
     solution = Vector{Num}(undef, rows)
     for (block_rows, block_columns) in system_blocks(coefficients)
+        if length(block_rows) == 1
+            r = @inbounds block_rows[1]
+            c = @inbounds block_columns[1]
+            a = @inbounds coefficients[r, c]
+            rhs = @inbounds right_hand_side[r]
+            if isequal(a, SYMBOLIC_ONE)
+                @inbounds solution[c] = Num(rhs)
+                continue
+            elseif isequal(a, SYMBOLIC_NEG_ONE)
+                @inbounds solution[c] = Num(_negate_node(rhs))
+                continue
+            elseif isequal(rhs, SYMBOLIC_ZERO) &&
+                (issym(a) || (isconst(a) && !is_structural_zero(a)))
+                @inbounds solution[c] = Num(SYMBOLIC_ZERO)
+                continue
+            end
+        end
         solution[block_columns] = bareiss_solve(
             coefficients[block_rows, block_columns], right_hand_side[block_rows]
         )
@@ -106,14 +123,12 @@ end
     return a * b
 end
 
-_neg_constant_node(value::Number) = Const{NUM_VARTYPE}(-value)
-
 @inline function _scale_by_number(scale::SymbolicNode, @nospecialize(weight))::SymbolicNode
-    with_number(isone, weight) && return scale
-    with_number(iszero, weight) && return SYMBOLIC_ZERO
-    isequal(scale, SYMBOLIC_ONE) && return with_number(constant_node, weight)
-    isequal(scale, SYMBOLIC_NEG_ONE) && return with_number(_neg_constant_node, weight)
-    return scale * with_number(constant_node, weight)
+    _isone_val(weight) && return scale
+    _iszero_val(weight) && return SYMBOLIC_ZERO
+    isequal(scale, SYMBOLIC_ONE) && return _constant_node(weight)
+    isequal(scale, SYMBOLIC_NEG_ONE) && return _neg_constant_node_val(weight)
+    return scale * _constant_node(weight)
 end
 
 @inline function _negate_node(x::SymbolicNode)::SymbolicNode
@@ -173,7 +188,7 @@ function _extract_linear!(
             true
         end
         BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
-            if !with_number(iszero, coeff)
+            if !_iszero_val(coeff)
                 _push_row_term!(
                     row_single,
                     row_multi,
@@ -204,7 +219,7 @@ function _extract_linear!(
                 has_var && return false
                 has_var = true
                 var_base = base
-                var_exp_is_one = with_number(isone, exponent)
+                var_exp_is_one = _isone_val(exponent)
             end
             if !has_var
                 _push_row_term!(
@@ -225,11 +240,7 @@ function _extract_linear!(
                 ofac = SYMBOLIC_ONE
                 for (base, exponent) in dict
                     base === var_base && continue
-                    ofac = if with_number(isone, exponent)
-                        base
-                    else
-                        base^with_number(constant_node, exponent)
-                    end
+                    ofac = _isone_val(exponent) ? base : base^_constant_node(exponent)
                     break
                 end
                 _mul_nodes(scaled, ofac)
@@ -241,11 +252,7 @@ function _extract_linear!(
                     base === var_base && continue
                     push!(
                         factors,
-                        if with_number(isone, exponent)
-                            base
-                        else
-                            base^with_number(constant_node, exponent)
-                        end,
+                        _isone_val(exponent) ? base : base^_constant_node(exponent),
                     )
                 end
                 length(factors) == 1 ? factors[1] : mul_worker(NUM_VARTYPE, factors)
@@ -383,7 +390,31 @@ denominator. Without it the expressions grow every time a system is rearranged.
 """
 function solve_linear_system(equations, variables)
     solution = fraction_free_linear_solve(equations, variables)
-    return reduce_denominator.(collapse_pythagorean.(solution))
+    den_cache = nothing
+    @inbounds for i in eachindex(solution)
+        s = unwrap(solution[i])
+        solution[i] = @match s begin
+            BSImpl.Div(; num, den) => begin
+                num2 = collapse_pythagorean(num)
+                if den_cache === nothing
+                    den_cache = Dict{SymbolicNode,SymbolicNode}()
+                end
+                den2 = get!(den_cache, den) do
+                    d1 = collapse_pythagorean(den)
+                    return _trig_complexity(d1) >= 2 ? unwrap(trig_reduce(Num(d1))) : d1
+                end
+                if isequal(den2, SYMBOLIC_ONE)
+                    Num(num2)
+                elseif num2 === num && den2 === den
+                    Num(s)
+                else
+                    Num(num2 / den2)
+                end
+            end
+            _ => Num(collapse_pythagorean(s))
+        end
+    end
+    return solution
 end
 
 "Is `entry` zero on its face, so the row and column it joins are unrelated?"
@@ -487,19 +518,43 @@ function is_ring_constant(x::SymbolicNode)
            v isa Bool
 end
 
+@inline function _record_atom!(atoms::RingAtoms, x::SymbolicNode)
+    get!(atoms.index, x) do
+        push!(atoms.atoms, x)
+        return length(atoms.atoms)
+    end
+    return atoms
+end
+
 "Record the atoms of `x` in `atoms`, in order of first appearance."
 function collect_atoms!(atoms::RingAtoms, x::SymbolicNode)
     is_ring_constant(x) && return atoms
     @match x begin
-        BSImpl.AddMul(;) => for argument in arguments(x)
-            collect_atoms!(atoms, argument)
+        BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
+            if !_iszero_val(coeff) && !_is_ring_coeff_val(coeff)
+                _record_atom!(atoms, _constant_node(coeff))
+            end
+            for (k, v) in dict
+                collect_atoms!(atoms, k)
+                if !_is_ring_coeff_val(v)
+                    _record_atom!(atoms, _constant_node(v))
+                end
+            end
+        else
+            if !_isone_val(coeff) && !_is_ring_coeff_val(coeff)
+                _record_atom!(atoms, _constant_node(coeff))
+            end
+            for (k, v) in dict
+                if _is_nonneg_int(v)
+                    collect_atoms!(atoms, k)
+                else
+                    _record_atom!(atoms, k^_constant_node(v))
+                end
+            end
         end
         BSImpl.Term(; f, args) && if f === (^) && is_ring_exponent(args[2])
         end => collect_atoms!(atoms, args[1])
-        _ => get!(atoms.index, x) do
-            push!(atoms.atoms, x)
-            return length(atoms.atoms)
-        end
+        _ => _record_atom!(atoms, x)
     end
     return atoms
 end
@@ -533,8 +588,54 @@ function is_poly_one(p::SparsePoly)
     return length(p.coeffs) == 1 && iszero(p.degs[1]) && isone(p.coeffs[1])
 end
 
+const _EMPTY_EXPS = UInt16[]
+const _EMPTY_DEGS = UInt32[]
+const _EMPTY_INT128 = Int128[]
+const _EMPTY_BIGINT = BigInt[]
+
+@inline _empty_coeffs(::Type{Int128}) = _EMPTY_INT128
+@inline _empty_coeffs(::Type{BigInt}) = _EMPTY_BIGINT
+@inline _empty_coeffs(::Type{C}) where {C<:Integer} = C[]
+
 function poly_zero(::Type{C}, nvars::Int) where {C<:Integer}
-    return SparsePoly{C}(nvars, UInt16[], UInt32[], C[])
+    return SparsePoly{C}(nvars, _EMPTY_EXPS, _EMPTY_DEGS, _empty_coeffs(C))
+end
+
+"Reusable scratch buffers for `poly_mul` and `poly_divexact` across a Bareiss solve."
+mutable struct PolyWorkspace{C<:Integer}
+    slots::Vector{Int32}
+    hashes::Vector{UInt32}
+    acc_exps::Vector{UInt16}
+    acc_degs::Vector{UInt32}
+    acc_coeffs::Vector{C}
+    tmp::Vector{UInt16}
+    order::Vector{Int}
+    e_q::Vector{UInt16}
+    buf_exps_a::Vector{UInt16}
+    buf_degs_a::Vector{UInt32}
+    buf_coeffs_a::Vector{C}
+    buf_exps_b::Vector{UInt16}
+    buf_degs_b::Vector{UInt32}
+    buf_coeffs_b::Vector{C}
+end
+
+function PolyWorkspace{C}(nvars::Int) where {C<:Integer}
+    return PolyWorkspace{C}(
+        Int32[],
+        UInt32[],
+        UInt16[],
+        UInt32[],
+        C[],
+        Vector{UInt16}(undef, nvars),
+        Int[],
+        UInt16[],
+        UInt16[],
+        UInt32[],
+        C[],
+        UInt16[],
+        UInt32[],
+        C[],
+    )
 end
 
 function poly_const(::Type{C}, nvars::Int, c::C) where {C<:Integer}
@@ -755,90 +856,135 @@ function _poly_mul_monomial(a::SparsePoly{C}, b::SparsePoly{C}, ib::Int) where {
     return SparsePoly{C}(m, exps, degs, coeffs)
 end
 
-function poly_mul(a::SparsePoly{C}, b::SparsePoly{C}) where {C<:Integer}
+function poly_mul(
+    a::SparsePoly{C}, b::SparsePoly{C}, ws::PolyWorkspace{C}=PolyWorkspace{C}(a.nvars)
+) where {C<:Integer}
     (iszero(a) || iszero(b)) && return poly_zero(C, a.nvars)
     la, lb = length(a), length(b)
     lb == 1 && return _poly_mul_monomial(a, b, 1)
     la == 1 && return _poly_mul_monomial(b, a, 1)
 
     m = a.nvars
-    # Open-addressed hash accumulator keyed by monomial exponents
-    init_est = min(la * lb, max(16, 4 * (la + lb)))
-    cap = nextpow(2, max(16, 2 * init_est))
-    mask = UInt64(cap - 1)
-    slots = zeros(Int, cap)
-    hashes = Vector{UInt64}(undef, cap)
-
-    acc_exps = UInt16[]
-    acc_degs = UInt32[]
-    acc_coeffs = C[]
-    sizehint!(acc_exps, m * init_est)
-    sizehint!(acc_degs, init_est)
-    sizehint!(acc_coeffs, init_est)
-    tmp = Vector{UInt16}(undef, m)
+    acc_exps = empty!(ws.acc_exps)
+    acc_degs = empty!(ws.acc_degs)
+    acc_coeffs = empty!(ws.acc_coeffs)
+    tmp = ws.tmp
+    length(tmp) < m && resize!(tmp, m)
     n_unique = 0
 
-    @inbounds for ia in 1:la
-        ca = a.coeffs[ia]
-        da = a.degs[ia]
-        offa = (ia - 1) * m
-        for ib in 1:lb
-            c_prod = _imul(ca, b.coeffs[ib])
-            d_prod = da + b.degs[ib]
-            offb = (ib - 1) * m
-            h = 0xcbf29ce484222325
-            for k in 1:m
-                ek = a.exps[offa + k] + b.exps[offb + k]
-                tmp[k] = ek
-                h = xor(h, UInt64(ek)) * 0x00000100000001b3
-            end
-
-            pos = Int(h & mask) + 1
-            while true
-                idx = slots[pos]
-                if idx == 0
-                    # Insert new monomial
+    if la * lb <= 8
+        @inbounds for ia in 1:la
+            ca = a.coeffs[ia]
+            da = a.degs[ia]
+            offa = (ia - 1) * m
+            for ib in 1:lb
+                c_prod = _imul(ca, b.coeffs[ib])
+                d_prod = da + b.degs[ib]
+                offb = (ib - 1) * m
+                for k in 1:m
+                    tmp[k] = a.exps[offa + k] + b.exps[offb + k]
+                end
+                found = 0
+                for idx in 1:n_unique
+                    if acc_degs[idx] == d_prod &&
+                        _eq_monomial(acc_exps, (idx - 1) * m, tmp, 0, m)
+                        found = idx
+                        break
+                    end
+                end
+                if found == 0
                     n_unique += 1
-                    append!(acc_exps, tmp)
+                    for k in 1:m
+                        push!(acc_exps, tmp[k])
+                    end
                     push!(acc_degs, d_prod)
                     push!(acc_coeffs, c_prod)
-                    slots[pos] = n_unique
-                    hashes[pos] = h
-                    if 2 * n_unique >= cap
-                        # Rehash
-                        cap *= 2
-                        mask = UInt64(cap - 1)
-                        new_slots = zeros(Int, cap)
-                        new_hashes = Vector{UInt64}(undef, cap)
-                        for s in eachindex(slots)
-                            old_idx = slots[s]
-                            old_idx == 0 && continue
-                            oh = hashes[s]
-                            np = Int(oh & mask) + 1
-                            while new_slots[np] != 0
-                                np = (np & (cap - 1)) + 1
-                            end
-                            new_slots[np] = old_idx
-                            new_hashes[np] = oh
-                        end
-                        slots = new_slots
-                        hashes = new_hashes
-                    end
-                    break
-                elseif hashes[pos] == h &&
-                    acc_degs[idx] == d_prod &&
-                    _eq_monomial(acc_exps, (idx - 1) * m, tmp, 0, m)
-                    acc_coeffs[idx] = _iadd(acc_coeffs[idx], c_prod)
-                    break
+                else
+                    acc_coeffs[found] = _iadd(acc_coeffs[found], c_prod)
                 end
-                pos = (pos & (cap - 1)) + 1
+            end
+        end
+    else
+        # Open-addressed hash accumulator keyed by monomial exponents, reusing `ws` buffers.
+        init_est = min(la * lb, max(16, 4 * (la + lb)))
+        cap = nextpow(2, max(16, 2 * init_est))
+        slots = ws.slots
+        hashes = ws.hashes
+        if length(slots) < cap
+            resize!(slots, cap)
+            resize!(hashes, cap)
+        end
+        @inbounds for s in 1:cap
+            slots[s] = Int32(0)
+        end
+        mask = UInt32(cap - 1)
+
+        @inbounds for ia in 1:la
+            ca = a.coeffs[ia]
+            da = a.degs[ia]
+            offa = (ia - 1) * m
+            for ib in 1:lb
+                c_prod = _imul(ca, b.coeffs[ib])
+                d_prod = da + b.degs[ib]
+                offb = (ib - 1) * m
+                h = 0x811c9dc5
+                for k in 1:m
+                    ek = a.exps[offa + k] + b.exps[offb + k]
+                    tmp[k] = ek
+                    h = xor(h, UInt32(ek)) * 0x01000193
+                end
+
+                pos = Int(h & mask) + 1
+                while true
+                    idx = Int(slots[pos])
+                    if idx == 0
+                        # Insert new monomial
+                        n_unique += 1
+                        for k in 1:m
+                            push!(acc_exps, tmp[k])
+                        end
+                        push!(acc_degs, d_prod)
+                        push!(acc_coeffs, c_prod)
+                        slots[pos] = Int32(n_unique)
+                        hashes[pos] = h
+                        if 2 * n_unique >= cap
+                            # Rehash
+                            old_cap = cap
+                            cap *= 2
+                            mask = UInt32(cap - 1)
+                            new_slots = zeros(Int32, cap)
+                            new_hashes = Vector{UInt32}(undef, cap)
+                            for s in 1:old_cap
+                                old_idx = slots[s]
+                                old_idx == Int32(0) && continue
+                                oh = hashes[s]
+                                np = Int(oh & mask) + 1
+                                while new_slots[np] != Int32(0)
+                                    np = (np & (cap - 1)) + 1
+                                end
+                                new_slots[np] = old_idx
+                                new_hashes[np] = oh
+                            end
+                            slots = new_slots
+                            hashes = new_hashes
+                            ws.slots = slots
+                            ws.hashes = hashes
+                        end
+                        break
+                    elseif hashes[pos] == h &&
+                        acc_degs[idx] == d_prod &&
+                        _eq_monomial(acc_exps, (idx - 1) * m, tmp, 0, m)
+                        acc_coeffs[idx] = _iadd(acc_coeffs[idx], c_prod)
+                        break
+                    end
+                    pos = (pos & (cap - 1)) + 1
+                end
             end
         end
     end
 
     # Collect nonzero terms and sort in descending deglex order
-    order = Int[]
-    sizehint!(order, n_unique)
+    order = empty!(ws.order)
     @inbounds for idx in 1:n_unique
         iszero(acc_coeffs[idx]) || push!(order, idx)
     end
@@ -985,7 +1131,9 @@ function _sub_scaled_shifted_into!(
 end
 
 "Exact division `num / den` in `Z[x_1, ..., x_m]`, guaranteed exact by Sylvester's identity."
-function poly_divexact(num::SparsePoly{C}, den::SparsePoly{C}) where {C<:Integer}
+function poly_divexact(
+    num::SparsePoly{C}, den::SparsePoly{C}, ws::PolyWorkspace{C}=PolyWorkspace{C}(num.nvars)
+) where {C<:Integer}
     iszero(num) && return num
     is_poly_one(den) && return num
     m = num.nvars
@@ -1013,27 +1161,29 @@ function poly_divexact(num::SparsePoly{C}, den::SparsePoly{C}) where {C<:Integer
     q_exps = sizehint!(UInt16[], m * q_est)
     q_degs = sizehint!(UInt32[], q_est)
     q_coeffs = sizehint!(C[], q_est)
-    e_q = Vector{UInt16}(undef, m)
-    tmp = Vector{UInt16}(undef, m)
+    e_q = ws.e_q
+    tmp = ws.tmp
+    length(e_q) < m && resize!(e_q, m)
+    length(tmp) < m && resize!(tmp, m)
     c_den = den.coeffs[1]
     d_den = den.degs[1]
 
-    init_cap = (ln - 1) + (ld - 1)
-    buf_exps_a = Vector{UInt16}(undef, m * init_cap)
-    buf_degs_a = Vector{UInt32}(undef, init_cap)
-    buf_coeffs_a = Vector{C}(undef, init_cap)
-    buf_exps_b = UInt16[]
-    buf_degs_b = UInt32[]
-    buf_coeffs_b = C[]
+    buf_exps_a = ws.buf_exps_a
+    buf_degs_a = ws.buf_degs_a
+    buf_coeffs_a = ws.buf_coeffs_a
+    buf_exps_b = ws.buf_exps_b
+    buf_degs_b = ws.buf_degs_b
+    buf_coeffs_b = ws.buf_coeffs_b
 
     # First step reads directly from `num` into buffer A.
     @inbounds begin
         c_q = div(num.coeffs[1], c_den)
         d_q = num.degs[1] - d_den
         for k in 1:m
-            e_q[k] = num.exps[k] - den.exps[k]
+            ek = num.exps[k] - den.exps[k]
+            e_q[k] = ek
+            push!(q_exps, ek)
         end
-        append!(q_exps, e_q)
         push!(q_degs, d_q)
         push!(q_coeffs, c_q)
     end
@@ -1058,9 +1208,10 @@ function poly_divexact(num::SparsePoly{C}, den::SparsePoly{C}) where {C<:Integer
             c_q = div(buf_coeffs_a[1], c_den)
             d_q = buf_degs_a[1] - d_den
             for k in 1:m
-                e_q[k] = buf_exps_a[k] - den.exps[k]
+                ek = buf_exps_a[k] - den.exps[k]
+                e_q[k] = ek
+                push!(q_exps, ek)
             end
-            append!(q_exps, e_q)
             push!(q_degs, d_q)
             push!(q_coeffs, c_q)
             rem_len = _sub_scaled_shifted_into!(
@@ -1081,9 +1232,10 @@ function poly_divexact(num::SparsePoly{C}, den::SparsePoly{C}) where {C<:Integer
             c_q = div(buf_coeffs_b[1], c_den)
             d_q = buf_degs_b[1] - d_den
             for k in 1:m
-                e_q[k] = buf_exps_b[k] - den.exps[k]
+                ek = buf_exps_b[k] - den.exps[k]
+                e_q[k] = ek
+                push!(q_exps, ek)
             end
-            append!(q_exps, e_q)
             push!(q_degs, d_q)
             push!(q_coeffs, c_q)
             rem_len = _sub_scaled_shifted_into!(
@@ -1110,14 +1262,19 @@ end
 # Symbolic <-> SparsePoly{C} conversion
 # --------------------------------------------------------------------------
 
-function _exact_num_den(::Type{C}, x::SymbolicNode)::Tuple{C,C} where {C<:Integer}
-    v = unwrap_const(x)
+@inline function _exact_num_den_val(
+    ::Type{C}, @nospecialize(v)
+)::Tuple{C,C} where {C<:Integer}
     v isa Int && return (C(v), one(C))
     v isa Rational{Int} && return (C(numerator(v)), C(denominator(v)))
     v isa BigInt && return (C(v), one(C))
     v isa Rational{BigInt} && return (C(numerator(v)), C(denominator(v)))
     v isa Bool && return (C(v), one(C))
-    return throw(ArgumentError("$x is not an exact rational constant."))
+    return throw(ArgumentError("$v is not an exact rational constant."))
+end
+
+function _exact_num_den(::Type{C}, x::SymbolicNode)::Tuple{C,C} where {C<:Integer}
+    return _exact_num_den_val(C, unwrap_const(x))
 end
 
 function _frac_add(
@@ -1135,10 +1292,10 @@ function _frac_add(
 end
 
 function _frac_mul(
-    p1::SparsePoly{C}, d1::C, p2::SparsePoly{C}, d2::C
+    p1::SparsePoly{C}, d1::C, p2::SparsePoly{C}, d2::C, ws::PolyWorkspace{C}
 )::Tuple{SparsePoly{C},C} where {C<:Integer}
     (iszero(p1) || iszero(p2)) && return (poly_zero(C, p1.nvars), one(C))
-    p = poly_mul(p1, p2)
+    p = poly_mul(p1, p2, ws)
     d = _imul(d1, d2)
     if !isone(d)
         g = gcd(poly_content(p), d)
@@ -1150,9 +1307,29 @@ function _frac_mul(
     return (p, d)
 end
 
+function _frac_scale_exact(
+    p::SparsePoly{C}, d::C, vn::C, vd::C
+)::Tuple{SparsePoly{C},C} where {C<:Integer}
+    iszero(p) && return (p, one(C))
+    iszero(vn) && return (poly_zero(C, p.nvars), one(C))
+    p2 = isone(vn) ? p : poly_scale(p, vn)
+    d2 = _imul(d, vd)
+    if !isone(d2)
+        g = gcd(poly_content(p2), d2)
+        if !isone(g)
+            p2 = poly_div_scalar(p2, g)
+            d2 = div(d2, g)
+        end
+    end
+    return (p2, d2)
+end
+
 "`x` as `(numerator_poly, positive_int_denominator)` over `Z[atoms]`."
 function to_ring_frac(
-    ::Type{C}, atoms::RingAtoms, x::SymbolicNode
+    ::Type{C},
+    atoms::RingAtoms,
+    x::SymbolicNode,
+    ws::PolyWorkspace{C}=PolyWorkspace{C}(length(atoms.atoms)),
 )::Tuple{SparsePoly{C},C} where {C<:Integer}
     m = length(atoms.atoms)
     if is_ring_constant(x)
@@ -1160,26 +1337,65 @@ function to_ring_frac(
         return (poly_const(C, m, n), d)
     end
     return @match x begin
-        BSImpl.AddMul(; variant) => if variant === AddMulVariant.ADD
-            p = poly_zero(C, m)
-            d = one(C)
-            for argument in arguments(x)
-                pa, da = to_ring_frac(C, atoms, argument)
-                p, d = _frac_add(p, d, pa, da)
+        BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
+            p, d = if _iszero_val(coeff)
+                (poly_zero(C, m), one(C))
+            elseif _is_ring_coeff_val(coeff)
+                cn, cd = _exact_num_den_val(C, coeff)
+                (poly_const(C, m, cn), cd)
+            else
+                (poly_var(C, m, atoms.index[_constant_node(coeff)]), one(C))
+            end
+            for (k, v) in dict
+                pk, dk = to_ring_frac(C, atoms, k, ws)
+                if !_isone_val(v)
+                    if _is_ring_coeff_val(v)
+                        vn, vd = _exact_num_den_val(C, v)
+                        pk, dk = _frac_scale_exact(pk, dk, vn, vd)
+                    else
+                        pv = poly_var(C, m, atoms.index[_constant_node(v)])
+                        pk, dk = _frac_mul(pk, dk, pv, one(C), ws)
+                    end
+                end
+                p, d = _frac_add(p, d, pk, dk)
             end
             (p, d)
         else
-            p = poly_const(C, m, one(C))
+            has_init = false
+            p = poly_zero(C, m)
             d = one(C)
-            for argument in arguments(x)
-                pa, da = to_ring_frac(C, atoms, argument)
-                p, d = _frac_mul(p, d, pa, da)
+            if !_isone_val(coeff)
+                has_init = true
+                if _is_ring_coeff_val(coeff)
+                    cn, cd = _exact_num_den_val(C, coeff)
+                    p = poly_const(C, m, cn)
+                    d = cd
+                else
+                    p = poly_var(C, m, atoms.index[_constant_node(coeff)])
+                end
             end
-            (p, d)
+            for (k, v) in dict
+                pk, dk = if _isone_val(v)
+                    to_ring_frac(C, atoms, k, ws)
+                elseif _is_nonneg_int(v)
+                    pa, da = to_ring_frac(C, atoms, k, ws)
+                    e = _repetitions(v)
+                    (poly_pow(pa, e), _ipow(da, e))
+                else
+                    (poly_var(C, m, atoms.index[k ^ _constant_node(v)]), one(C))
+                end
+                if !has_init
+                    p, d = pk, dk
+                    has_init = true
+                else
+                    p, d = _frac_mul(p, d, pk, dk, ws)
+                end
+            end
+            has_init ? (p, d) : (poly_const(C, m, one(C)), one(C))
         end
         BSImpl.Term(; f, args) && if f === (^) && is_ring_exponent(args[2])
         end => begin
-            pa, da = to_ring_frac(C, atoms, args[1])
+            pa, da = to_ring_frac(C, atoms, args[1], ws)
             k = ring_exponent(args[2])
             (poly_pow(pa, k), _ipow(da, k))
         end
@@ -1217,8 +1433,35 @@ function _is_plain_atom(x::SymbolicNode)::Bool
     end
 end
 
+function _atom_hash_order(atom_vec::Vector{SymbolicNode})
+    m = length(atom_vec)
+    atom_hashes = Vector{UInt}(undef, m)
+    atom_order = Vector{Int}(undef, m)
+    @inbounds for k in 1:m
+        atom_hashes[k] = hash(atom_vec[k])::UInt
+        atom_order[k] = k
+    end
+    # Insertion sort on m (small number of ring atoms)
+    @inbounds for i in 2:m
+        idx = atom_order[i]
+        hi = atom_hashes[idx]
+        j = i - 1
+        while j >= 1 && atom_hashes[atom_order[j]] > hi
+            atom_order[j + 1] = atom_order[j]
+            j -= 1
+        end
+        atom_order[j + 1] = idx
+    end
+    return atom_hashes, atom_order
+end
+
 function _build_plain_monomial(
-    exps::Vector{UInt16}, off::Int, m::Int, atom_vec::Vector{SymbolicNode}
+    exps::Vector{UInt16},
+    off::Int,
+    m::Int,
+    atom_vec::Vector{SymbolicNode},
+    atom_hashes::Vector{UInt},
+    atom_order::Vector{Int},
 )::SymbolicNode
     nnz = 0
     k1 = 0
@@ -1237,15 +1480,23 @@ function _build_plain_monomial(
         @inbounds a = atom_vec[k1]
         return e1 == 1 ? a : a^Int(e1)
     end
-    md = SymbolicUtils.ACDict{NUM_VARTYPE}()
-    sizehint!(md, nnz)
-    @inbounds for k in 1:m
+    kh = Vector{UInt}(undef, nnz)
+    ks = Vector{SymbolicNode}(undef, nnz)
+    vs = Vector{Number}(undef, nnz)
+    pos = 0
+    @inbounds for idx in 1:m
+        k = atom_order[idx]
         e = exps[off + k]
         if e != 0
-            md[atom_vec[k]] = Int(e)
+            pos += 1
+            kh[pos] = atom_hashes[k]
+            ks[pos] = atom_vec[k]
+            vs[pos] = Int(e)
         end
     end
-    return SymbolicUtils.Mul{NUM_VARTYPE}(1, md; type=Real)
+    return SymbolicUtils.Mul{NUM_VARTYPE}(
+        1, SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+    )
 end
 
 function _from_ring_fallback(polynomial::SparsePoly{C}, atoms::RingAtoms) where {C<:Integer}
@@ -1277,6 +1528,74 @@ function _from_ring_fallback(polynomial::SparsePoly{C}, atoms::RingAtoms) where 
     return Num(nterms == 1 ? addends[1] : add_worker(NUM_VARTYPE, addends))
 end
 
+function _from_ring_plain(
+    polynomial::SparsePoly{C},
+    atoms::RingAtoms,
+    atom_hashes::Vector{UInt},
+    atom_order::Vector{Int},
+)::Num where {C<:Integer}
+    nterms = length(polynomial)
+    nterms == 0 && return Num(SYMBOLIC_ZERO)
+    m = polynomial.nvars
+    atom_vec = atoms.atoms
+    if nterms == 1
+        @inbounds c = polynomial.coeffs[1]
+        @inbounds if iszero(polynomial.degs[1])
+            return Num(symbolic_integer(c))
+        end
+        if isone(c)
+            return Num(
+                _build_plain_monomial(
+                    polynomial.exps, 0, m, atom_vec, atom_hashes, atom_order
+                ),
+            )
+        end
+        nnz = 0
+        @inbounds for k in 1:m
+            polynomial.exps[k] != 0 && (nnz += 1)
+        end
+        kh = Vector{UInt}(undef, nnz)
+        ks = Vector{SymbolicNode}(undef, nnz)
+        vs = Vector{Number}(undef, nnz)
+        pos = 0
+        @inbounds for idx in 1:m
+            k = atom_order[idx]
+            e = polynomial.exps[k]
+            if e != 0
+                pos += 1
+                kh[pos] = atom_hashes[k]
+                ks[pos] = atom_vec[k]
+                vs[pos] = Int(e)
+            end
+        end
+        return Num(
+            SymbolicUtils.Mul{NUM_VARTYPE}(
+                _narrow_int(c), SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+            ),
+        )
+    end
+
+    # Constant term (degree 0), if present, is always last in descending deglex order.
+    @inbounds has_const = iszero(polynomial.degs[nterms])
+    n_nonconst = has_const ? nterms - 1 : nterms
+    @inbounds const_coeff = has_const ? _narrow_int(polynomial.coeffs[nterms]) : 0
+
+    kh = Vector{UInt}(undef, n_nonconst)
+    ks = Vector{SymbolicNode}(undef, n_nonconst)
+    vs = Vector{Number}(undef, n_nonconst)
+    @inbounds for i in 1:n_nonconst
+        mon = _build_plain_monomial(
+            polynomial.exps, (i - 1) * m, m, atom_vec, atom_hashes, atom_order
+        )
+        ks[i] = mon
+        kh[i] = hash(mon)::UInt
+        vs[i] = _narrow_int(polynomial.coeffs[i])
+    end
+    _sort_vecdict_arrays!(kh, ks, vs)
+    ad = SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs)
+    return Num(SymbolicUtils.Add{NUM_VARTYPE}(const_coeff, ad; type=Real))
+end
+
 """
 Rebuild a symbolic expression from a polynomial of the solution ring.
 
@@ -1288,52 +1607,11 @@ function from_ring(
     polynomial::SparsePoly{C},
     atoms::RingAtoms,
     plain_atoms::Bool=all(_is_plain_atom, atoms.atoms),
-) where {C<:Integer}
-    nterms = length(polynomial)
-    nterms == 0 && return Num(SYMBOLIC_ZERO)
+)::Num where {C<:Integer}
+    length(polynomial) == 0 && return Num(SYMBOLIC_ZERO)
     plain_atoms || return _from_ring_fallback(polynomial, atoms)
-
-    m = polynomial.nvars
-    atom_vec = atoms.atoms
-    if nterms == 1
-        @inbounds c = polynomial.coeffs[1]
-        @inbounds if iszero(polynomial.degs[1])
-            return Num(symbolic_integer(c))
-        end
-        if isone(c)
-            return Num(_build_plain_monomial(polynomial.exps, 0, m, atom_vec))
-        end
-        md = SymbolicUtils.ACDict{NUM_VARTYPE}()
-        @inbounds for k in 1:m
-            e = polynomial.exps[k]
-            e != 0 && (md[atom_vec[k]] = Int(e))
-        end
-        return Num(SymbolicUtils.Mul{NUM_VARTYPE}(_narrow_int(c), md; type=Real))
-    end
-
-    # Constant term (degree 0), if present, is always last in descending deglex order.
-    @inbounds has_const = iszero(polynomial.degs[nterms])
-    n_nonconst = has_const ? nterms - 1 : nterms
-    @inbounds const_coeff = has_const ? _narrow_int(polynomial.coeffs[nterms]) : 0
-
-    if n_nonconst <= 16
-        ad = SymbolicUtils.ACDict{NUM_VARTYPE}()
-        sizehint!(ad, n_nonconst)
-        @inbounds for i in 1:n_nonconst
-            mon = _build_plain_monomial(polynomial.exps, (i - 1) * m, m, atom_vec)
-            ad[mon] = _narrow_int(polynomial.coeffs[i])
-        end
-        return Num(SymbolicUtils.Add{NUM_VARTYPE}(const_coeff, ad; type=Real))
-    end
-
-    ks = Vector{SymbolicNode}(undef, n_nonconst)
-    vs = Vector{Number}(undef, n_nonconst)
-    @inbounds for i in 1:n_nonconst
-        ks[i] = _build_plain_monomial(polynomial.exps, (i - 1) * m, m, atom_vec)
-        vs[i] = _narrow_int(polynomial.coeffs[i])
-    end
-    ad = SymbolicUtils.ACDict{NUM_VARTYPE}(ks, vs)
-    return Num(SymbolicUtils.Add{NUM_VARTYPE}(const_coeff, ad; type=Real))
+    atom_hashes, atom_order = _atom_hash_order(atoms.atoms)
+    return _from_ring_plain(polynomial, atoms, atom_hashes, atom_order)
 end
 
 function _readout_entry(
@@ -1352,9 +1630,16 @@ function _readout_entry(
         numerator = poly_neg(numerator)
         denominator = poly_neg(denominator)
     end
-    is_poly_one(denominator) && return from_ring(numerator, atoms, plain_atoms)
-    return from_ring(numerator, atoms, plain_atoms) /
-           from_ring(denominator, atoms, plain_atoms)
+    if !plain_atoms
+        is_poly_one(denominator) && return _from_ring_fallback(numerator, atoms)
+        return _from_ring_fallback(numerator, atoms) /
+               _from_ring_fallback(denominator, atoms)
+    end
+    atom_hashes, atom_order = _atom_hash_order(atoms.atoms)
+    is_poly_one(denominator) &&
+        return _from_ring_plain(numerator, atoms, atom_hashes, atom_order)
+    return _from_ring_plain(numerator, atoms, atom_hashes, atom_order) /
+           _from_ring_plain(denominator, atoms, atom_hashes, atom_order)
 end
 
 function _readout_block!(
@@ -1364,6 +1649,11 @@ function _readout_block!(
     atoms::RingAtoms,
 ) where {C<:Integer}
     plain_atoms = all(_is_plain_atom, atoms.atoms)
+    atom_hashes, atom_order = if plain_atoms
+        _atom_hash_order(atoms.atoms)
+    else
+        (UInt[], Int[])
+    end
     flip_sign = leading_coefficient(det) < 0
     if flip_sign
         det = poly_neg(det)
@@ -1372,6 +1662,14 @@ function _readout_block!(
     det_is_one = is_poly_one(det)
     has_det_sym = false
     det_sym = Num(SYMBOLIC_ONE)
+
+    @inline function _read(p::SparsePoly{C})
+        return if plain_atoms
+            _from_ring_plain(p, atoms, atom_hashes, atom_order)
+        else
+            _from_ring_fallback(p, atoms)
+        end
+    end
 
     @inbounds for row in eachindex(solution, numerators)
         num = numerators[row]
@@ -1383,21 +1681,21 @@ function _readout_block!(
         g = isone(det_c) ? one(C) : gcd(poly_content(num), det_c)
         if isone(g)
             if det_is_one
-                solution[row] = from_ring(num, atoms, plain_atoms)
+                solution[row] = _read(num)
             else
                 if !has_det_sym
-                    det_sym = from_ring(det, atoms, plain_atoms)
+                    det_sym = _read(det)
                     has_det_sym = true
                 end
-                solution[row] = from_ring(num, atoms, plain_atoms) / det_sym
+                solution[row] = _read(num) / det_sym
             end
         else
             num_r = poly_div_scalar(num, g)
             den_r = poly_div_scalar(det, g)
             solution[row] = if is_poly_one(den_r)
-                from_ring(num_r, atoms, plain_atoms)
+                _read(num_r)
             else
-                from_ring(num_r, atoms, plain_atoms) / from_ring(den_r, atoms, plain_atoms)
+                _read(num_r) / _read(den_r)
             end
         end
     end
@@ -1406,8 +1704,10 @@ end
 
 @noinline function _bareiss_solve_bigint(
     atoms::RingAtoms, coefficients::AbstractMatrix, right_hand_side::AbstractVector
-)
-    return bareiss_solve_typed(BigInt, atoms, coefficients, right_hand_side)
+)::Vector{Num}
+    return Base.invokelatest(
+        bareiss_solve_typed, BigInt, atoms, coefficients, right_hand_side
+    )::Vector{Num}
 end
 
 "Solve one block `coefficients * x = right_hand_side` by Bareiss–Jordan elimination."
@@ -1430,17 +1730,18 @@ function bareiss_solve_typed(
     right_hand_side::AbstractVector,
 ) where {C<:Integer}
     n = size(coefficients, 1)
+    ws = PolyWorkspace{C}(length(atoms.atoms))
     augmented = Matrix{SparsePoly{C}}(undef, n, n + 1)
     row_dens = Vector{C}(undef, n + 1)
     for row in 1:n
         L = one(C)
         for column in 1:n
-            p, d = to_ring_frac(C, atoms, coefficients[row, column])
+            p, d = to_ring_frac(C, atoms, coefficients[row, column], ws)
             augmented[row, column] = p
             row_dens[column] = d
             L = _ilcm(L, d)
         end
-        p, d = to_ring_frac(C, atoms, right_hand_side[row])
+        p, d = to_ring_frac(C, atoms, right_hand_side[row], ws)
         augmented[row, n + 1] = p
         row_dens[n + 1] = d
         L = _ilcm(L, d)
@@ -1461,14 +1762,20 @@ function bareiss_solve_typed(
     elseif n == 2
         a11, a12, b1 = augmented[1, 1], augmented[1, 2], augmented[1, 3]
         a21, a22, b2 = augmented[2, 1], augmented[2, 2], augmented[2, 3]
-        det = poly_sub(bareiss_product(a11, a22, 1, 2), bareiss_product(a12, a21, 1, 2))
+        det = poly_sub(
+            bareiss_product(a11, a22, 1, 2, ws), bareiss_product(a12, a21, 1, 2, ws)
+        )
         iszero(det) && throw(LinearAlgebra.SingularException(2))
-        num1 = poly_sub(bareiss_product(b1, a22, 1, 2), bareiss_product(a12, b2, 1, 2))
-        num2 = poly_sub(bareiss_product(a11, b2, 1, 2), bareiss_product(b1, a21, 1, 2))
+        num1 = poly_sub(
+            bareiss_product(b1, a22, 1, 2, ws), bareiss_product(a12, b2, 1, 2, ws)
+        )
+        num2 = poly_sub(
+            bareiss_product(a11, b2, 1, 2, ws), bareiss_product(b1, a21, 1, 2, ws)
+        )
         return _readout_block!(solution, SparsePoly{C}[num1, num2], det, atoms)
     end
 
-    det = bareiss_jordan!(augmented)
+    det = bareiss_jordan!(augmented, ws)
     return _readout_block!(solution, @view(augmented[:, n + 1]), det, atoms)
 end
 
@@ -1481,7 +1788,10 @@ Columns `1:pivot_index` are never read after step `pivot_index`, so only columns
 and the final pivot is `det(A)`. Each step divides by the previous pivot, which Sylvester's
 identity guarantees to be exact, so the entries stay polynomials.
 """
-function bareiss_jordan!(augmented::Matrix{SparsePoly{C}}) where {C<:Integer}
+function bareiss_jordan!(
+    augmented::Matrix{SparsePoly{C}},
+    ws::PolyWorkspace{C}=PolyWorkspace{C}(augmented[1, 1].nvars),
+) where {C<:Integer}
     n = size(augmented, 1)
     ncols = size(augmented, 2)
     m = augmented[1, 1].nvars
@@ -1505,18 +1815,18 @@ function bareiss_jordan!(augmented::Matrix{SparsePoly{C}}) where {C<:Integer}
             factor = augmented[row, pivot_index]
             factor_is_zero = iszero(factor)
             for column in (pivot_index + 1):ncols
-                lhs = bareiss_product(pivot, augmented[row, column], pivot_index, n)
+                lhs = bareiss_product(pivot, augmented[row, column], pivot_index, n, ws)
                 numerator = if factor_is_zero
                     lhs
                 else
                     poly_sub(
                         lhs,
                         bareiss_product(
-                            factor, augmented[pivot_index, column], pivot_index, n
+                            factor, augmented[pivot_index, column], pivot_index, n, ws
                         ),
                     )
                 end
-                entry = poly_divexact(numerator, previous_pivot)
+                entry = poly_divexact(numerator, previous_pivot, ws)
                 length(entry) > BAREISS_TERM_BUDGET && throw(
                     BareissTooLarge(
                         "Bareiss entry reached $(length(entry)) terms at pivot " *
@@ -1554,7 +1864,11 @@ end
 
 "Multiply two Bareiss entries, refusing products predicted to be unmanageably wide."
 function bareiss_product(
-    left::SparsePoly{C}, right::SparsePoly{C}, pivot_index::Int, n::Int
+    left::SparsePoly{C},
+    right::SparsePoly{C},
+    pivot_index::Int,
+    n::Int,
+    ws::PolyWorkspace{C}=PolyWorkspace{C}(left.nvars),
 ) where {C<:Integer}
     predicted = length(left) * length(right)
     predicted > BAREISS_PRODUCT_BUDGET && throw(
@@ -1563,5 +1877,5 @@ function bareiss_product(
             "$(n), over the $(BAREISS_PRODUCT_BUDGET) term product budget",
         ),
     )
-    return poly_mul(left, right)
+    return poly_mul(left, right, ws)
 end

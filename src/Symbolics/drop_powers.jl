@@ -58,10 +58,9 @@ function _power_terms_below(
     deg::Int,
     dropped::Base.RefValue{Bool},
 )
-    with_number(isone, exponent) &&
-        return _expanded_monotone_below(base, vars, deg, dropped)
-    with_number(is_distributed_power, exponent) || begin
-        t = ExpandedTerm(base^with_number(constant_node, exponent))
+    _isone_val(exponent) && return _expanded_monotone_below(base, vars, deg, dropped)
+    _is_distributed_power(exponent) || begin
+        t = ExpandedTerm(base^_constant_node(exponent))
         d_rat, _ = monomial_degree(t.factors, vars)
         d = Int(d_rat)
         if d >= deg
@@ -70,13 +69,13 @@ function _power_terms_below(
         end
         return Tuple{ExpandedTerm,Int}[(t, d)]
     end
-    n = with_number(repetitions, exponent)
+    n = _repetitions(exponent)
     terms = _expanded_monotone_below(base, vars, deg, dropped)
     isempty(terms) && return terms
     if length(terms) == 1
         term, d1 = only(terms)
         isequal(term.denominator, SYMBOLIC_ONE) || begin
-            t = ExpandedTerm(base^with_number(constant_node, exponent))
+            t = ExpandedTerm(base^_constant_node(exponent))
             return Tuple{ExpandedTerm,Int}[(t, 0)]
         end
         dn = d1 * n
@@ -103,14 +102,13 @@ function _expanded_monotone_below(
     return @match x begin
         BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
             terms = Tuple{ExpandedTerm,Int}[]
-            with_number(iszero, coeff) ||
-                push!(terms, (ExpandedTerm(with_number(constant_node, coeff)), 0))
+            _iszero_val(coeff) || push!(terms, (ExpandedTerm(_constant_node(coeff)), 0))
             for (summand, weight) in dict
                 sub = _expanded_monotone_below(summand, vars, deg, dropped)
-                if with_number(isone, weight)
+                if _isone_val(weight)
                     append!(terms, sub)
                 else
-                    factor = with_number(constant_node, weight)
+                    factor = _constant_node(weight)
                     for (t, d) in sub
                         push!(
                             terms,
@@ -125,10 +123,8 @@ function _expanded_monotone_below(
             terms
         else
             terms = Tuple{ExpandedTerm,Int}[(ExpandedTerm(SymbolicNode[], SYMBOLIC_ONE), 0)]
-            if !with_number(isone, coeff)
-                c_term = Tuple{ExpandedTerm,Int}[(
-                    ExpandedTerm(with_number(constant_node, coeff)), 0
-                )]
+            if !_isone_val(coeff)
+                c_term = Tuple{ExpandedTerm,Int}[(ExpandedTerm(_constant_node(coeff)), 0)]
                 terms = _distribute_below(terms, c_term, deg, dropped)
             end
             for (base, exponent) in dict
@@ -179,8 +175,7 @@ function _expanded_terms_below(
         BSImpl.AddMul(; coeff, dict, variant) && if variant === AddMulVariant.ADD
         end => begin
             terms = ExpandedTerm[]
-            with_number(iszero, coeff) ||
-                push!(terms, ExpandedTerm(with_number(constant_node, coeff)))
+            _iszero_val(coeff) || push!(terms, ExpandedTerm(_constant_node(coeff)))
             for (summand, weight) in dict
                 sub = _expanded_terms_below(summand, vars, deg, dropped)
                 append_weighted!(terms, sub, weight)
@@ -230,7 +225,7 @@ function min_degree_bound(x::SymbolicNode, vars::Set{SymbolicNode})::Rational{In
     x in vars && return 1//1
     return @match x begin
         BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
-            bound = with_number(iszero, coeff) ? 1//0 : 0//1
+            bound = _iszero_val(coeff) ? 1//0 : 0//1
             for summand in keys(dict)
                 b = min_degree_bound(summand, vars)
                 b < bound && (bound = b)
@@ -265,7 +260,7 @@ function power_min_degree_bound(
         e = to_rational_int(exponent)
         return isinteger(e) ? e : -1//0
     end
-    if with_number(is_expanded_power, exponent)
+    if _is_expanded_power(exponent)
         b = min_degree_bound(base, vars)
         return b == -1//0 ? -1//0 : to_rational_int(exponent) * b
     end
@@ -323,7 +318,7 @@ function power_degree_bound(
     base::SymbolicNode, @nospecialize(exponent), vars::Set{SymbolicNode}
 )
     base in vars && return max(to_rational_int(exponent), 0//1)
-    with_number(is_expanded_power, exponent) || return 0//1
+    _is_expanded_power(exponent) || return 0//1
     return to_rational_int(exponent) * degree_bound(base, vars)
 end
 

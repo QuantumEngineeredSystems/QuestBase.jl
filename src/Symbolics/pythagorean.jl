@@ -14,23 +14,45 @@ collapse_pythagorean(x::Num) = Num(collapse_pythagorean(unwrap(x)))
 function collapse_pythagorean(x::Equation)
     return Equation(collapse_pythagorean(x.lhs), collapse_pythagorean(x.rhs))
 end
+function _has_squared_trig_key(k::SymbolicNode)::Bool
+    is_squared_trig(k) && return true
+    return @match k begin
+        BSImpl.AddMul(; dict, variant) && if variant === AddMulVariant.MUL
+        end => begin
+            for (base, exponent) in dict
+                if is_trig_call(base) && exponent isa Int && exponent == 2
+                    return true
+                end
+            end
+            false
+        end
+        _ => false
+    end
+end
+
 function collapse_pythagorean(x::SymbolicNode)
     return @match x begin
-        BSImpl.AddMul(; variant) => begin
-            args = arguments(x)
-            changed = false
-            mapped = Vector{SymbolicNode}(undef, length(args))
-            @inbounds for i in eachindex(args)
-                new_arg = collapse_pythagorean(args[i])
-                mapped[i] = new_arg
-                changed |= (new_arg !== args[i])
+        BSImpl.AddMul(; dict, variant) => begin
+            any_changed = false
+            for k in keys(dict)
+                if collapse_pythagorean(k) !== k
+                    any_changed = true
+                    break
+                end
             end
-            rebuilt = if !changed
+            rebuilt = if !any_changed
                 x
-            elseif variant === AddMulVariant.ADD
-                add_worker(NUM_VARTYPE, mapped)
             else
-                mul_worker(NUM_VARTYPE, mapped)
+                args = arguments(x)
+                mapped = Vector{SymbolicNode}(undef, length(args))
+                @inbounds for i in eachindex(args)
+                    mapped[i] = collapse_pythagorean(args[i])
+                end
+                if variant === AddMulVariant.ADD
+                    add_worker(NUM_VARTYPE, mapped)
+                else
+                    mul_worker(NUM_VARTYPE, mapped)
+                end
             end
             variant === AddMulVariant.ADD ? collapse_pythagorean_sum(rebuilt) : rebuilt
         end
@@ -40,14 +62,27 @@ function collapse_pythagorean(x::SymbolicNode)
             (n2 === num && d2 === den) ? x : n2 / d2
         end
         BSImpl.Term(; f, args) => begin
-            changed = false
-            mapped = Vector{SymbolicNode}(undef, length(args))
+            mapped = nothing
             @inbounds for i in eachindex(args)
-                new_arg = collapse_pythagorean(args[i])
-                mapped[i] = new_arg
-                changed |= (new_arg !== args[i])
+                a = args[i]
+                new_arg = collapse_pythagorean(a)
+                if new_arg !== a
+                    if mapped === nothing
+                        mapped = Vector{SymbolicNode}(undef, length(args))
+                        for j in 1:(i - 1)
+                            mapped[j] = args[j]
+                        end
+                    end
+                    mapped[i] = new_arg
+                elseif mapped !== nothing
+                    mapped[i] = new_arg
+                end
             end
-            changed ? SymbolicUtils.maketerm(SymbolicNode, f, mapped, nothing) : x
+            if mapped === nothing
+                x
+            else
+                SymbolicUtils.maketerm(SymbolicNode, f, mapped, nothing)
+            end
         end
         _ => x
     end
@@ -124,6 +159,22 @@ expressions, so hashing the argument and coefficient is cheap. Summands are visi
 and each pairs with the earliest summand still free, which keeps the result deterministic.
 """
 function collapse_pythagorean_sum(x::SymbolicNode)
+    has_candidate = @match x begin
+        BSImpl.AddMul(; dict, variant) && if variant === AddMulVariant.ADD
+        end => begin
+            length(dict) > 1 || return x
+            found = false
+            for k in keys(dict)
+                if _has_squared_trig_key(k)
+                    found = true
+                    break
+                end
+            end
+            found
+        end
+        _ => return x
+    end
+    has_candidate || return x
     summands = summands_of(x)
     length(summands) > 1 || return x
     splits = SquaredTrig[]

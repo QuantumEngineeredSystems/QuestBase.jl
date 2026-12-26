@@ -63,17 +63,15 @@ function expanded_terms(x::SymbolicNode)
     return @match x begin
         BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
             terms = ExpandedTerm[]
-            with_number(iszero, coeff) ||
-                push!(terms, ExpandedTerm(with_number(constant_node, coeff)))
+            _iszero_val(coeff) || push!(terms, ExpandedTerm(_constant_node(coeff)))
             for (summand, weight) in dict
                 append_weighted!(terms, expanded_terms(summand), weight)
             end
             terms
         else
             terms = [ExpandedTerm(SymbolicNode[], SYMBOLIC_ONE)]
-            with_number(isone, coeff) || (
-                terms = distribute(terms, [ExpandedTerm(with_number(constant_node, coeff))])
-            )
+            _isone_val(coeff) ||
+                (terms = distribute(terms, [ExpandedTerm(_constant_node(coeff))]))
             for (base, exponent) in dict
                 terms = distribute(terms, power_terms(base, exponent))
             end
@@ -97,10 +95,10 @@ end
 function append_weighted!(
     destination::Vector{ExpandedTerm}, terms::Vector{ExpandedTerm}, @nospecialize(weight)
 )
-    if with_number(isone, weight)
+    if _isone_val(weight)
         append!(destination, terms)
     else
-        factor = with_number(constant_node, weight)
+        factor = _constant_node(weight)
         for term in terms
             push!(
                 destination,
@@ -113,20 +111,19 @@ end
 
 "The expanded terms of `base^exponent` for a numeric `exponent`."
 function power_terms(base::SymbolicNode, @nospecialize(exponent))
-    with_number(isone, exponent) && return expanded_terms(base)
-    if with_number(is_inverse_power, exponent)
-        n = with_number(repetitions, exponent)
+    _isone_val(exponent) && return expanded_terms(base)
+    if _is_inverse_power(exponent)
+        n = _repetitions(exponent)
         denominator = expanded_expression(power_terms(base, n))
         return [ExpandedTerm(SymbolicNode[], denominator)]
     end
-    with_number(is_distributed_power, exponent) ||
-        return [ExpandedTerm(base^with_number(constant_node, exponent))]
-    n = with_number(repetitions, exponent)
+    _is_distributed_power(exponent) || return [ExpandedTerm(base^_constant_node(exponent))]
+    n = _repetitions(exponent)
     terms = expanded_terms(base)
     if length(terms) == 1
         term = only(terms)
         isequal(term.denominator, SYMBOLIC_ONE) ||
-            return [ExpandedTerm(base^with_number(constant_node, exponent))]
+            return [ExpandedTerm(base^_constant_node(exponent))]
         return [ExpandedTerm(repeat(term.factors, n), SYMBOLIC_ONE)]
     end
     powers = terms

@@ -167,7 +167,11 @@ positive_power(power::Number, factor::SymbolicNode) = non_polynomial(factor)
 function trig_power(factor::SymbolicNode)
     exponent = last(base_exponent(factor))
     isconst(exponent) || non_polynomial(factor)
-    return with_const(power -> positive_power(power, factor), exponent)
+    v = unwrap_const(exponent)
+    v isa Int && v > 0 && return v
+    v isa BigInt && v > 0 && return Int(v)
+    v isa Bool && v && return 1
+    return non_polynomial(factor)
 end
 
 """
@@ -176,10 +180,8 @@ time-free factor that fails this, such as `1/cos(ψ)`, is a plain coefficient in
 """
 function is_spectral_power(factor::SymbolicNode)
     exponent = last(base_exponent(factor))
-    return isconst(exponent) && with_const(is_positive_integer, exponent)
+    return isconst(exponent) && _is_expanded_power(unwrap_const(exponent))
 end
-is_positive_integer(value::Integer) = value > 0
-is_positive_integer(value::Number) = false
 
 function nonlinear_argument(argument::SymbolicNode)
     return throw(ArgumentError("The trig argument $argument is not linear in time."))
@@ -265,10 +267,18 @@ function scan_addend(scan::ProjectionScan, term::ExpandedTerm)
             push!(rest, factor)
         end
     end
-    sort!(rest; by=hash)
-    return ScannedAddend(
-        coefficient, rest, term.denominator, merge_powers!(sort!(signature))
-    )
+    if length(rest) == 2
+        if hash(@inbounds rest[1]) > hash(@inbounds rest[2])
+            @inbounds rest[1], rest[2] = rest[2], rest[1]
+        end
+    elseif length(rest) > 2
+        sort!(rest; by=hash)
+    end
+    if length(signature) > 1
+        sort!(signature)
+        merge_powers!(signature)
+    end
+    return ScannedAddend(coefficient, rest, term.denominator, signature)
 end
 
 "The sorted signature `k => p_k` with the powers of a repeated trig factor `k` summed."
@@ -303,21 +313,44 @@ function scan_projection(terms::Vector{ExpandedTerm}, time, specs)
 end
 
 """
-The weights of the exponentials `exp(i k⋅atoms)` of a trig product, keyed by `k`. A product
-of a few factors has only a handful of keys, so a vector searched linearly is cheaper to
-build and merge than a dictionary.
+The weights of the exponentials `exp(i k⋅atoms)` of a trig product, keyed by `k`. Keys are
+stored packed in a flat `Vector{R}` of length `key_length * length(weights)` so convolution
+and lookup avoid per-key vector allocations.
 """
-const Spectrum{R} = Vector{Pair{Vector{R},Complex{R}}}
+struct Spectrum{R}
+    key_length::Int
+    keys::Vector{R}
+    weights::Vector{Complex{R}}
+end
+
+Spectrum{R}(key_length::Int) where {R} = Spectrum{R}(key_length, R[], Complex{R}[])
+Base.isempty(s::Spectrum) = isempty(s.weights)
+Base.length(s::Spectrum) = length(s.weights)
+
+@inline function _spectrum_key_eq(
+    keys::Vector{R}, off::Int, key::AbstractVector{R}, n::Int
+)::Bool where {R}
+    @inbounds for j in 1:n
+        keys[off + j] == key[j] || return false
+    end
+    return true
+end
 
 "Add the weight `w` at `key` to `spectrum`, merging it into an equal key."
-function accumulate!(spectrum::Spectrum{R}, key::Vector{R}, w::Complex{R}) where {R}
-    for i in eachindex(spectrum)
-        if first(spectrum[i]) == key
-            spectrum[i] = key => last(spectrum[i]) + w
+function accumulate!(spectrum::Spectrum{R}, key::AbstractVector{R}, w::Complex{R}) where {R}
+    n = spectrum.key_length
+    keys = spectrum.keys
+    weights = spectrum.weights
+    @inbounds for i in eachindex(weights)
+        if _spectrum_key_eq(keys, (i - 1) * n, key, n)
+            weights[i] += w
             return spectrum
         end
     end
-    push!(spectrum, key => w)
+    @inbounds for j in 1:n
+        push!(keys, key[j])
+    end
+    push!(weights, w)
     return spectrum
 end
 
@@ -347,17 +380,30 @@ function dense_combination(::Type{R}, combination::AtomCombination, n::Int) wher
 end
 
 function trig_spectrum(::Type{R}, factor::TrigFactor, nf::Int, np::Int) where {R}
-    key = vcat(
-        dense_combination(R, factor.argument.frequency, nf),
-        dense_combination(R, factor.argument.phase, np),
-    )
+    n = nf + np
+    key = Vector{R}(undef, n)
+    fill!(key, zero(R))
+    @inbounds for (index, coefficient) in factor.argument.frequency
+        key[index] = R <: Rational ? with_exact(R, coefficient) : with_const(R, coefficient)
+    end
+    @inbounds for (index, coefficient) in factor.argument.phase
+        key[nf + index] =
+            R <: Rational ? with_exact(R, coefficient) : with_const(R, coefficient)
+    end
     half = one(R) / 2
     w₊, w₋ = if factor.sine
         Complex(zero(half), -half), Complex(zero(half), half)
     else
         Complex(half, zero(half)), Complex(half, zero(half))
     end
-    return accumulate!(accumulate!(Spectrum{R}(), key, w₊), -key, w₋)
+    spec = Spectrum{R}(n)
+    sizehint!(spec.keys, 2 * n)
+    sizehint!(spec.weights, 2)
+    accumulate!(spec, key, w₊)
+    @inbounds for j in 1:n
+        key[j] = -key[j]
+    end
+    return accumulate!(spec, key, w₋)
 end
 
 function ProjectionProblem{R}(scanned::ScannedExpression) where {R}
@@ -384,19 +430,30 @@ end
 @noinline _with_problem_typed(::Type{R}, f::F, scanned::ScannedExpression) where {R,F} =
     f(ProjectionProblem{R}(scanned))
 
+@noinline function _with_problem_big(
+    @nospecialize(f), scanned::ScannedExpression, inexact::Bool
+)
+    return if inexact
+        Base.invokelatest(_with_problem_typed, BigFloat, f, scanned)
+    else
+        Base.invokelatest(_with_problem_typed, Rational{BigInt}, f, scanned)
+    end
+end
+
 """
     with_problem(f, scanned)
 
 `f` applied to the `ProjectionProblem` of `scanned` in the number type its constants need.
-Each branch names its type, so `f` is compiled for every one and the call stays inferable.
+The common machine-precision branches (`Rational{Int}` and `Float64`) stay statically
+compiled; the rare arbitrary-precision branches (`Rational{BigInt}`, `BigFloat`) defer
+compilation until needed so they do not bloat the package image.
 """
 function with_problem(f::F, scanned::ScannedExpression) where {F}
     kind = scanned.numeric_kind
-    if kind.inexact
-        kind.big && return _with_problem_typed(BigFloat, f, scanned)
-        return _with_problem_typed(Float64, f, scanned)
+    if kind.big
+        return _with_problem_big(f, scanned, kind.inexact)
     end
-    kind.big && return _with_problem_typed(Rational{BigInt}, f, scanned)
+    kind.inexact && return _with_problem_typed(Float64, f, scanned)
     return _with_problem_typed(Rational{Int}, f, scanned)
 end
 
@@ -483,39 +540,60 @@ function phase_index!(table::PhaseTable{R}, phase::Vector{R}) where {R}
     return phase_index!(table, phase, Vector{R}(undef, length(phase)))
 end
 
-function _accumulate_scratch!(
-    spectrum::Spectrum{R}, key::Vector{R}, w::Complex{R}
+function convolve(
+    a::Spectrum{R}, b::Spectrum{R}, scratch::Vector{R}=Vector{R}(undef, a.key_length)
 ) where {R}
-    @inbounds for i in eachindex(spectrum)
-        if first(spectrum[i]) == key
-            spectrum[i] = first(spectrum[i]) => last(spectrum[i]) + w
-            return spectrum
+    n = a.key_length
+    (isempty(a) || isempty(b)) && return Spectrum{R}(n)
+    la, lb = length(a), length(b)
+    est = la * lb
+    keys = sizehint!(R[], n * est)
+    weights = sizehint!(Complex{R}[], est)
+    product = Spectrum{R}(n, keys, weights)
+    ak, aw = a.keys, a.weights
+    bk, bw = b.keys, b.weights
+    @inbounds for ia in 1:la
+        offa = (ia - 1) * n
+        wa = aw[ia]
+        for ib in 1:lb
+            offb = (ib - 1) * n
+            for k in 1:n
+                scratch[k] = ak[offa + k] + bk[offb + k]
+            end
+            accumulate!(product, scratch, wa * bw[ib])
         end
     end
-    push!(spectrum, copy(key) => w)
-    return spectrum
-end
-
-function convolve(a::Spectrum{R}, b::Spectrum{R}) where {R}
-    (isempty(a) || isempty(b)) && return Spectrum{R}()
-    n = length(first(first(a)))
-    scratch = Vector{R}(undef, n)
-    product = sizehint!(Spectrum{R}(), length(a) * length(b))
-    @inbounds for (ka, wa) in a, (kb, wb) in b
-        for k in 1:n
-            scratch[k] = ka[k] + kb[k]
+    # Compact out zero-weight entries in place
+    out = 0
+    @inbounds for i in eachindex(weights)
+        w = weights[i]
+        iszero(w) && continue
+        out += 1
+        if out != i
+            weights[out] = w
+            off_src = (i - 1) * n
+            off_dst = (out - 1) * n
+            for k in 1:n
+                keys[off_dst + k] = keys[off_src + k]
+            end
         end
-        _accumulate_scratch!(product, scratch, wa * wb)
     end
-    return filter!(!iszero ∘ last, product)
+    if out != length(weights)
+        resize!(weights, out)
+        resize!(keys, out * n)
+    end
+    return product
 end
 
 "Whether the frequency part of `key` equals `+ω` and `-ω`."
-function frequency_match(key::Vector{R}, ω::Vector{R}) where {R}
-    plus = minus = true
-    for i in eachindex(ω)
-        plus &= key[i] == ω[i]
-        minus &= key[i] == -ω[i]
+@inline function frequency_match(keys::Vector{R}, off::Int, ω::Vector{R}) where {R}
+    plus = true
+    minus = true
+    @inbounds for i in eachindex(ω)
+        ki = keys[off + i]
+        ωi = ω[i]
+        plus &= ki == ωi
+        minus &= ki == -ωi
     end
     return plus, minus
 end
@@ -532,11 +610,16 @@ function project_spectrum(
     spectrum::Spectrum{R}, target::DenseTarget{R}, phases::PhaseTable{R}
 ) where {R}
     nf = length(target.frequency)
+    n = spectrum.key_length
     phase_buf = Vector{R}(undef, length(phases.atoms))
     totals = Dict{Int,Tuple{R,R}}()
-    for (key, w) in spectrum
-        plus, minus = frequency_match(key, target.frequency)
+    keys = spectrum.keys
+    weights = spectrum.weights
+    @inbounds for i in eachindex(weights)
+        off = (i - 1) * n
+        plus, minus = frequency_match(keys, off, target.frequency)
         plus | minus || continue
+        w = weights[i]
         a, b = real(w), imag(w)
         α, β = if target.kind != SinePart
             (a, -b)
@@ -545,7 +628,9 @@ function project_spectrum(
         else
             plus ? (-b, -a) : (b, a)
         end
-        index, flipped = phase_index!(phases, @view(key[(nf + 1):end]), phase_buf)
+        index, flipped = phase_index!(
+            phases, @view(keys[(off + nf + 1):(off + n)]), phase_buf
+        )
         α₀, β₀ = get(totals, index, (zero(R), zero(R)))
         totals[index] = (α₀ + α, β₀ + (flipped ? -β : β))
     end
@@ -568,15 +653,21 @@ function product_spectrum(
     problem::ProjectionProblem{R},
     signature::Vector{Pair{Int,Int}},
     spectra::SpectrumCache{R},
+    scratch::Vector{R}=Vector{R}(undef, problem.key_length),
 ) where {R}
-    isempty(signature) &&
-        return Spectrum{R}([zeros(R, problem.key_length) => one(Complex{R})])
+    if isempty(signature)
+        return Spectrum{R}(
+            problem.key_length, zeros(R, problem.key_length), Complex{R}[one(Complex{R})]
+        )
+    end
     haskey(spectra, signature) && return spectra[signature]
     factor, power = last(signature)
     prefix = signature[1:(end - 1)]
     power > 1 && push!(prefix, factor => power - 1)
     spectrum = convolve(
-        product_spectrum(problem, prefix, spectra), problem.factor_spectra[factor]
+        product_spectrum(problem, prefix, spectra, scratch),
+        problem.factor_spectra[factor],
+        scratch,
     )
     spectra[signature] = spectrum
     return spectrum
@@ -597,37 +688,57 @@ end
 The numeric weight of every term `rest * trig` of one numerator. Like terms are summed here,
 in exact arithmetic, so each surviving term is built as an expression only once.
 """
-const TermWeights{R} = OrderedDict{
-    Tuple{Vector{SymbolicNode},SymbolicNode},Base.RefValue{R}
-}
+const TermWeights{R} = OrderedDict{Tuple{Vector{SymbolicNode},SymbolicNode},R}
 
 """
 The terms of one projected coefficient, grouped by the denominator of the addend they came
-from. Each group is summed before it is divided, so equal denominators are divided once and
-their numerators merge, instead of leaving one fraction per term.
+from. Unit-denominator terms go directly into `unit` without allocating an outer dictionary.
 """
-const DenominatorGroups{R} = OrderedDict{SymbolicNode,TermWeights{R}}
+mutable struct DenominatorGroups{R}
+    unit::TermWeights{R}
+    others::Union{Nothing,OrderedDict{SymbolicNode,TermWeights{R}}}
+end
+DenominatorGroups{R}() where {R} = DenominatorGroups{R}(TermWeights{R}(), nothing)
 
 function push_term!(
     groups::DenominatorGroups{R}, weight::R, addend::ScannedAddend, trig::SymbolicNode
 ) where {R}
     iszero(weight) && return groups
-    weights = get!(TermWeights{R}, groups, addend.denominator)
-    total = get!(() -> Ref(zero(R)), weights, (addend.rest, trig))
-    total[] += weight
+    weights = if isequal(addend.denominator, SYMBOLIC_ONE)
+        groups.unit
+    else
+        others = groups.others
+        if others === nothing
+            others = OrderedDict{SymbolicNode,TermWeights{R}}()
+            groups.others = others
+        end
+        get!(TermWeights{R}, others, addend.denominator)
+    end
+    key = (addend.rest, trig)
+    idx = OrderedCollections.ht_keyindex(weights, key, true)
+    if idx > 0
+        @inbounds weights.vals[idx] += weight
+    else
+        weights[key] = weight
+    end
     return groups
 end
 
 "The sum of every group's numerator over its denominator."
 function grouped_sum(groups::DenominatorGroups{R}) where {R}
+    others = groups.others
+    if others === nothing
+        return isempty(groups.unit) ? SYMBOLIC_ZERO : weighted_sum(groups.unit)
+    end
     fractions = SymbolicNode[]
-    for (denominator, weights) in groups
+    if !isempty(groups.unit)
+        numerator = weighted_sum(groups.unit)
+        isequal(numerator, SYMBOLIC_ZERO) || push!(fractions, numerator)
+    end
+    for (denominator, weights) in others
         numerator = weighted_sum(weights)
         isequal(numerator, SYMBOLIC_ZERO) && continue
-        push!(
-            fractions,
-            isequal(denominator, SYMBOLIC_ONE) ? numerator : numerator / denominator,
-        )
+        push!(fractions, numerator / denominator)
     end
     return polynomial(fractions)
 end
@@ -645,30 +756,102 @@ with `SymbolicUtils.Add` rather than by adding a node per term. Keys that name t
 monomial, such as a phase factor kept in `rest` or in `trig`, have their weights summed.
 """
 function weighted_sum(weights::TermWeights{R}) where {R}
+    isempty(weights) && return SYMBOLIC_ZERO
     constant = zero(R)
-    ac = SymbolicUtils.ACDict{NUM_VARTYPE}()
-    sizehint!(ac, length(weights))
-    for ((rest, trig), total) in weights
-        weight = total[]
+    nw = length(weights)
+    kh = Vector{UInt}(undef, nw)
+    ks = Vector{SymbolicNode}(undef, nw)
+    vs = Vector{Number}(undef, nw)
+    n = 0
+    @inbounds for ((rest, trig), weight) in weights
         iszero(weight) && continue
         key = monomial_node(rest, trig)
         if isequal(key, SYMBOLIC_ONE)
             constant += weight
         else
-            prev = get(ac, key, nothing)
-            if prev === nothing
-                ac[key] = number_value(weight)
-            else
-                updated = _value_as(R, prev) + weight
-                if iszero(updated)
-                    delete!(ac, key)
-                else
-                    ac[key] = number_value(updated)
+            n += 1
+            ks[n] = key
+            kh[n] = hash(key)::UInt
+            vs[n] = number_value(weight)
+        end
+    end
+    n == 0 && return Const{NUM_VARTYPE}(number_value(constant))
+    if n < nw
+        resize!(kh, n)
+        resize!(ks, n)
+        resize!(vs, n)
+    end
+    if n > 1
+        _sort_vecdict_arrays!(kh, ks, vs)
+        # Merge any duplicate monomials (only possible within equal-hash tie runs)
+        has_hash_tie = false
+        @inbounds for i in 2:n
+            if kh[i] == kh[i - 1]
+                has_hash_tie = true
+                break
+            end
+        end
+        if has_hash_tie
+            out = 0
+            i = 1
+            @inbounds while i <= n
+                h = kh[i]
+                j = i + 1
+                while j <= n && kh[j] == h
+                    j += 1
                 end
+                if j - i == 1
+                    out += 1
+                    if out != i
+                        kh[out] = h
+                        ks[out] = ks[i]
+                        vs[out] = vs[i]
+                    end
+                else
+                    run_start = out + 1
+                    for ii in i:(j - 1)
+                        ki = ks[ii]
+                        vi = _value_as(R, vs[ii])
+                        merged = false
+                        for jj in run_start:out
+                            if isequal(ks[jj], ki)
+                                updated = _value_as(R, vs[jj]) + vi
+                                vs[jj] = number_value(updated)
+                                merged = true
+                                break
+                            end
+                        end
+                        if !merged
+                            out += 1
+                            kh[out] = h
+                            ks[out] = ki
+                            vs[out] = number_value(vi)
+                        end
+                    end
+                end
+                i = j
+            end
+            # Drop any entries that cancelled to zero during tie-run merging
+            kept = 0
+            @inbounds for idx in 1:out
+                iszero(_value_as(R, vs[idx])) && continue
+                kept += 1
+                if kept != idx
+                    kh[kept] = kh[idx]
+                    ks[kept] = ks[idx]
+                    vs[kept] = vs[idx]
+                end
+            end
+            if kept != n
+                resize!(kh, kept)
+                resize!(ks, kept)
+                resize!(vs, kept)
             end
         end
     end
-    return SymbolicUtils.Add{NUM_VARTYPE}(number_value(constant), ac; type=Real)
+    return SymbolicUtils.Add{NUM_VARTYPE}(
+        number_value(constant), SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+    )
 end
 
 "The number `value` in the narrowest type that holds it, as SymbolicUtils stores constants."
@@ -682,7 +865,8 @@ to merge its exponent with any other power of the same base, which `mul_worker` 
 """
 function monomial_node(rest::Vector{SymbolicNode}, trig::SymbolicNode)
     has_trig = !isequal(trig, SYMBOLIC_ONE)
-    n = length(rest) + (has_trig ? 1 : 0)
+    nr = length(rest)
+    n = nr + (has_trig ? 1 : 0)
     n == 0 && return SYMBOLIC_ONE
     if n == 1
         return has_trig ? trig : @inbounds(rest[1])
@@ -700,17 +884,120 @@ function monomial_node(rest::Vector{SymbolicNode}, trig::SymbolicNode)
         factors = has_trig ? SymbolicNode[rest; trig] : copy(rest)
         return mul_worker(NUM_VARTYPE, factors)
     end
-    powers = SymbolicUtils.ACDict{NUM_VARTYPE}()
-    sizehint!(powers, n)
-    @inbounds for factor in rest
-        prev = get(powers, factor, nothing)
-        powers[factor] = prev === nothing ? 1 : (prev::Int + 1)
+    if n == 2
+        @inbounds f1 = rest[1]
+        f2 = has_trig ? trig : @inbounds(rest[2])
+        isequal(f1, f2) && return f1^2
+        h1 = hash(f1)::UInt
+        h2 = hash(f2)::UInt
+        if h1 <= h2
+            kh = UInt[h1, h2]
+            ks = SymbolicNode[f1, f2]
+        else
+            kh = UInt[h2, h1]
+            ks = SymbolicNode[f2, f1]
+        end
+        return SymbolicUtils.Mul{NUM_VARTYPE}(
+            1, SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, Number[1, 1]); type=Real
+        )
+    end
+    # Fast path when all factors in `rest` are identical (e.g. a^3 or a^2 * cos(2θ)).
+    if nr >= 2
+        @inbounds f0 = rest[1]
+        all_same = true
+        @inbounds for i in 2:nr
+            if !isequal(rest[i], f0)
+                all_same = false
+                break
+            end
+        end
+        if all_same
+            if !has_trig
+                return f0^nr
+            elseif isequal(trig, f0)
+                return f0^(nr + 1)
+            else
+                h1 = hash(f0)::UInt
+                h2 = hash(trig)::UInt
+                if h1 <= h2
+                    kh = UInt[h1, h2]
+                    ks = SymbolicNode[f0, trig]
+                    vs = Number[nr, 1]
+                else
+                    kh = UInt[h2, h1]
+                    ks = SymbolicNode[trig, f0]
+                    vs = Number[1, nr]
+                end
+                return SymbolicUtils.Mul{NUM_VARTYPE}(
+                    1, SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+                )
+            end
+        end
+    end
+    # `rest` is already sorted by `hash` in `scan_addend`. Deduplicate in a single linear pass
+    # and insert `trig` at its sorted hash position.
+    kh = Vector{UInt}(undef, n)
+    ks = Vector{SymbolicNode}(undef, n)
+    vs = Vector{Number}(undef, n)
+    len = 0
+    @inbounds for i in 1:nr
+        f = rest[i]
+        hf = hash(f)::UInt
+        merged = false
+        j = len
+        while j >= 1 && kh[j] == hf
+            if isequal(ks[j], f)
+                vs[j] = (vs[j]::Int) + 1
+                merged = true
+                break
+            end
+            j -= 1
+        end
+        if !merged
+            len += 1
+            kh[len] = hf
+            ks[len] = f
+            vs[len] = 1
+        end
     end
     if has_trig
-        prev = get(powers, trig, nothing)
-        powers[trig] = prev === nothing ? 1 : (prev::Int + 1)
+        ht = hash(trig)::UInt
+        pos = len + 1
+        merged = false
+        @inbounds for j in 1:len
+            hj = kh[j]
+            if hj == ht && isequal(ks[j], trig)
+                vs[j] = (vs[j]::Int) + 1
+                merged = true
+                break
+            elseif hj > ht
+                pos = j
+                break
+            end
+        end
+        if !merged
+            len += 1
+            @inbounds for j in len:-1:(pos + 1)
+                kh[j] = kh[j - 1]
+                ks[j] = ks[j - 1]
+                vs[j] = vs[j - 1]
+            end
+            @inbounds kh[pos] = ht
+            @inbounds ks[pos] = trig
+            @inbounds vs[pos] = 1
+        end
     end
-    return SymbolicUtils.Mul{NUM_VARTYPE}(1, powers; type=Real)
+    if len == 1
+        return @inbounds(ks[1])^(@inbounds(vs[1])::Int)
+    end
+    if len < n
+        resize!(kh, len)
+        resize!(ks, len)
+        resize!(vs, len)
+    end
+    return SymbolicUtils.Mul{NUM_VARTYPE}(
+        1, SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+    )
 end
 
 "The coefficient of every target of `problem`."
@@ -748,7 +1035,8 @@ which is built once for every distinct trig product in `x`.
 """
 function fourier_terms(x, t, specs)
     scanned = scan_projection(expanded_terms(unwrap(Num(x))), t, specs)
-    return Num[Num(term) for term in with_problem(project, scanned)]
+    raw = with_problem(project, scanned)::Vector{SymbolicNode}
+    return Num[Num(term) for term in raw]
 end
 
 function fourier_terms(x::Complex{Num}, t, specs)
@@ -802,13 +1090,18 @@ function signature_series(
     phase_buf::Vector{R},
 ) where {R}
     spectrum = product_spectrum(problem, signature, spectra)
-    slot_map = Dict{Tuple{Vector{R},Int},Int}()
-    freqs = Vector{R}[]
-    phase_ids = Int[]
-    acc = NTuple{4,R}[]
+    n = spectrum.key_length
+    keys = spectrum.keys
+    weights = spectrum.weights
+    nspec = length(weights)
+    est = cld(nspec, 2)
+    freqs = sizehint!(Vector{R}[], est)
+    phase_ids = sizehint!(Int[], est)
+    acc = sizehint!(NTuple{4,R}[], est)
     z = zero(R)
-    @inbounds for (key, w) in spectrum
-        ν_view = @view key[1:nf]
+    @inbounds for idx in 1:nspec
+        off = (idx - 1) * n
+        ν_view = @view keys[(off + 1):(off + nf)]
         folded = leading_entry(ν_view) < 0
         if folded
             for i in 1:nf
@@ -819,7 +1112,10 @@ function signature_series(
                 freq_buf[i] = ν_view[i]
             end
         end
-        index, flipped = phase_index!(phases, @view(key[(nf + 1):end]), phase_buf)
+        index, flipped = phase_index!(
+            phases, @view(keys[(off + nf + 1):(off + n)]), phase_buf
+        )
+        w = weights[idx]
         a, b = real(w), imag(w)
         s = flipped ? -one(R) : one(R)
         is_zero_f = iszero(freq_buf)
@@ -828,13 +1124,17 @@ function signature_series(
         cs = index == 1 ? z : -b * s
         sc = is_zero_f ? z : sign * b
         ss = (is_zero_f || index == 1) ? z : sign * a * s
-        slot = get(slot_map, (freq_buf, index), 0)
+        slot = 0
+        for j in eachindex(phase_ids)
+            if phase_ids[j] == index && freqs[j] == freq_buf
+                slot = j
+                break
+            end
+        end
         if slot == 0
-            ν_copy = copy(freq_buf)
-            push!(freqs, ν_copy)
+            push!(freqs, copy(freq_buf))
             push!(phase_ids, index)
             push!(acc, (cc, cs, sc, ss))
-            slot_map[(ν_copy, index)] = length(acc)
         else
             prev = acc[slot]
             acc[slot] = (prev[1] + cc, prev[2] + cs, prev[3] + sc, prev[4] + ss)
@@ -926,7 +1226,9 @@ fourier_series(x, t) = expanded_fourier_series(expanded_terms(unwrap(Num(x))), t
 function expanded_fourier_series(terms::Vector{ExpandedTerm}, t)
     scanned = scan_projection(terms, t, Tuple{Num,typeof(cos)}[])
     atoms = scanned.frequencies.atoms
-    return with_problem(problem -> fourier_series(problem, atoms), scanned)
+    return with_problem(
+        problem -> fourier_series(problem, atoms), scanned
+    )::Vector{FourierComponent}
 end
 
 function fourier_series(

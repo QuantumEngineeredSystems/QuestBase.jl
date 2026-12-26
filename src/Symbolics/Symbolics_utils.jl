@@ -111,6 +111,151 @@ function to_rational_int(@nospecialize(value))::Rational{Int}
     end
 end
 
+@inline function _iszero_val(@nospecialize(v))::Bool
+    v isa Int && return v == 0
+    v isa Float64 && return v == 0.0
+    v isa Rational{Int} && return iszero(v)
+    v isa Bool && return !v
+    v isa BigInt && return iszero(v)
+    v isa Rational{BigInt} && return iszero(v)
+    v isa BigFloat && return iszero(v)
+    v isa Float32 && return v == 0.0f0
+    v isa Complex{Int} && return iszero(v)
+    v isa ComplexF64 && return iszero(v)
+    v isa Complex{Bool} && return iszero(v)
+    v isa Complex{Rational{Int}} && return iszero(v)
+    return false
+end
+
+@inline function _isone_val(@nospecialize(v))::Bool
+    v isa Int && return v == 1
+    v isa Float64 && return v == 1.0
+    v isa Rational{Int} && return isone(v)
+    v isa Bool && return v
+    v isa BigInt && return isone(v)
+    v isa Rational{BigInt} && return isone(v)
+    v isa BigFloat && return isone(v)
+    v isa Float32 && return v == 1.0f0
+    v isa Complex{Int} && return isone(v)
+    v isa ComplexF64 && return isone(v)
+    v isa Complex{Bool} && return isone(v)
+    v isa Complex{Rational{Int}} && return isone(v)
+    return false
+end
+
+@inline function _is_distributed_power(@nospecialize(v))::Bool
+    return (v isa Int && v > 1) || (v isa BigInt && v > 1)
+end
+
+@inline function _is_inverse_power(@nospecialize(v))::Bool
+    return (v isa Int && v < 0) || (v isa BigInt && v < 0)
+end
+
+@inline function _is_expanded_power(@nospecialize(v))::Bool
+    return (v isa Int && v > 0) || (v isa BigInt && v > 0) || (v isa Bool && v)
+end
+
+@inline function _is_nonneg_int(@nospecialize(v))::Bool
+    return (v isa Int && v >= 0) || (v isa BigInt && v >= 0) || (v isa Bool)
+end
+
+@inline function _repetitions(@nospecialize(v))::Int
+    v isa Int && return abs(v)
+    v isa BigInt && return Int(abs(v))
+    v isa Bool && return Int(v)
+    return throw(ArgumentError("$v is not an integer power."))
+end
+
+@inline _constant_node(@nospecialize(v))::SymbolicNode = Const{NUM_VARTYPE}(v)
+
+@inline function _neg_constant_node_val(@nospecialize(v))::SymbolicNode
+    v isa Int && return Const{NUM_VARTYPE}(-v)
+    v isa Float64 && return Const{NUM_VARTYPE}(-v)
+    v isa Rational{Int} && return Const{NUM_VARTYPE}(-v)
+    v isa BigInt && return Const{NUM_VARTYPE}(-v)
+    v isa Rational{BigInt} && return Const{NUM_VARTYPE}(-v)
+    v isa BigFloat && return Const{NUM_VARTYPE}(-v)
+    v isa Float32 && return Const{NUM_VARTYPE}(-v)
+    v isa Bool && return Const{NUM_VARTYPE}(-v)
+    return with_number(x -> Const{NUM_VARTYPE}(-x), v)
+end
+
+@inline function _is_ring_coeff_val(@nospecialize(v))::Bool
+    return v isa Int ||
+           v isa Rational{Int} ||
+           v isa BigInt ||
+           v isa Rational{BigInt} ||
+           v isa Bool
+end
+
+"In-place sort of parallel `(keyhashes, keys, vals)` arrays by ascending `keyhashes`."
+function _sort_vecdict_arrays!(
+    kh::Vector{UInt},
+    ks::Vector{SymbolicNode},
+    vs::Vector{Number},
+    lo::Int=1,
+    hi::Int=length(kh),
+)
+    @inbounds while hi - lo >= 16
+        mid = (lo + hi) >>> 1
+        if kh[mid] < kh[lo]
+            kh[lo], kh[mid] = kh[mid], kh[lo]
+            ks[lo], ks[mid] = ks[mid], ks[lo]
+            vs[lo], vs[mid] = vs[mid], vs[lo]
+        end
+        if kh[hi] < kh[lo]
+            kh[lo], kh[hi] = kh[hi], kh[lo]
+            ks[lo], ks[hi] = ks[hi], ks[lo]
+            vs[lo], vs[hi] = vs[hi], vs[lo]
+        end
+        if kh[hi] < kh[mid]
+            kh[mid], kh[hi] = kh[hi], kh[mid]
+            ks[mid], ks[hi] = ks[hi], ks[mid]
+            vs[mid], vs[hi] = vs[hi], vs[mid]
+        end
+        pivot = kh[mid]
+        i = lo
+        j = hi
+        while true
+            while kh[i] < pivot
+                i += 1
+            end
+            while kh[j] > pivot
+                j -= 1
+            end
+            i >= j && break
+            kh[i], kh[j] = kh[j], kh[i]
+            ks[i], ks[j] = ks[j], ks[i]
+            vs[i], vs[j] = vs[j], vs[i]
+            i += 1
+            j -= 1
+        end
+        if j - lo < hi - j
+            _sort_vecdict_arrays!(kh, ks, vs, lo, j)
+            lo = j + 1
+        else
+            _sort_vecdict_arrays!(kh, ks, vs, j + 1, hi)
+            hi = j
+        end
+    end
+    @inbounds for i in (lo + 1):hi
+        h = kh[i]
+        k = ks[i]
+        v = vs[i]
+        j = i - 1
+        while j >= lo && kh[j] > h
+            kh[j + 1] = kh[j]
+            ks[j + 1] = ks[j]
+            vs[j + 1] = vs[j]
+            j -= 1
+        end
+        kh[j + 1] = h
+        ks[j + 1] = k
+        vs[j + 1] = v
+    end
+    return nothing
+end
+
 "Return true if `value` is a negative real number, without dynamic dispatch."
 function is_negative_real(@nospecialize(value))::Bool
     return @match value begin
