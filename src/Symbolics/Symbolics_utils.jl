@@ -96,6 +96,35 @@ function with_exact(f::F, x::SymbolicNode) where {F}
     end
 end
 
+"Convert an exact or floating real number payload to `Rational{Int}` without touching Irrational/Complex branches."
+function to_rational_int(@nospecialize(value))::Rational{Int}
+    return @match value begin
+        n::Int => Rational{Int}(n)
+        n::Rational{Int} => n
+        n::Float64 => Rational{Int}(n)
+        n::BigInt => Rational{Int}(n)
+        n::Rational{BigInt} => Rational{Int}(n)
+        n::BigFloat => Rational{Int}(n)
+        n::Float32 => Rational{Int}(n)
+        n::Bool => Rational{Int}(n)
+        _ => throw(ArgumentError("Unsupported exponent $value of type $(typeof(value))."))
+    end
+end
+
+"Return true if `value` is a negative real number, without dynamic dispatch."
+function is_negative_real(@nospecialize(value))::Bool
+    return @match value begin
+        n::Int => n < 0
+        n::Float64 => n < 0
+        n::Rational{Int} => n < 0
+        n::BigInt => n < 0
+        n::Rational{BigInt} => n < 0
+        n::BigFloat => n < 0
+        n::Float32 => n < 0
+        _ => false
+    end
+end
+
 """
 Apply a function f on every member of a sum or a product.
 
@@ -104,14 +133,26 @@ Rebuilt with `add_worker`/`mul_worker`; folding with `sum` is `O(n²)`.
 function apply_termwise(f::F, x::SymbolicNode) where {F}
     return @match x begin
         BSImpl.AddMul(; variant) => begin
-            terms = SymbolicNode[f(arg) for arg in arguments(x)]
+            args = arguments(x)
+            changed = false
+            terms = Vector{SymbolicNode}(undef, length(args))
+            @inbounds for i in eachindex(args)
+                t = f(args[i])
+                terms[i] = t
+                changed |= (t !== args[i])
+            end
+            !changed && return x
             if variant === AddMulVariant.ADD
                 add_worker(NUM_VARTYPE, terms)
             else
                 mul_worker(NUM_VARTYPE, terms)
             end
         end
-        BSImpl.Div(; num, den) => apply_termwise(f, num) / apply_termwise(f, den)
+        BSImpl.Div(; num, den) => begin
+            n2 = apply_termwise(f, num)
+            d2 = apply_termwise(f, den)
+            (n2 === num && d2 === den) ? x : n2 / d2
+        end
         _ => f(x)
     end
 end
@@ -147,6 +188,25 @@ function deep_substitute(eq::Equation, ur::Dict)
 end
 deep_substitute(x, ::Dict) = x
 
+function _unwrap_rules_dict(rules::Dict)
+    unwrap_rules = Dict{Any,Any}()
+    sizehint!(unwrap_rules, length(rules))
+    for (k, v) in rules
+        unwrap_rules[unwrap(k)] = unwrap(v)
+    end
+    return unwrap_rules
+end
+
+function _substitute_all_prepared(
+    x::Subtype, rules::Dict, unwrap_rules::Dict, include_derivatives::Bool
+)
+    result = deep_substitute(x, unwrap_rules)
+    if include_derivatives
+        result = Symbolics.substitute_in_deriv(result, rules)
+    end
+    return result
+end
+
 """
 $(TYPEDSIGNATURES)
 
@@ -155,19 +215,31 @@ Perform substitutions in `rules` on `x`.
 `Symbolics.substitute_in_deriv`.
 """
 function substitute_all(x::Subtype, rules::Dict; include_derivatives=true)
-    unwrap_rules = Dict(unwrap(k) => unwrap(v) for (k, v) in rules)
-    result = deep_substitute(x, unwrap_rules)
-    if include_derivatives
-        result = Symbolics.substitute_in_deriv(result, rules)
-    end
-    return result
+    isempty(rules) && return x
+    unwrap_rules = _unwrap_rules_dict(rules)
+    return _substitute_all_prepared(x, rules, unwrap_rules, include_derivatives)
 end
 
 const Collections = Union{Dict,Pair,Vector,OrderedDict}
+function substitute_all(
+    v::AbstractArray{<:Subtype}, rules::Collections; include_derivatives=true
+)
+    rules_dict = rules isa Dict ? rules : Dict(rules)
+    isempty(rules_dict) && return copy(v)
+    unwrap_rules = _unwrap_rules_dict(rules_dict)
+    return [
+        _substitute_all_prepared(x, rules_dict, unwrap_rules, include_derivatives) for
+        x in v
+    ]
+end
 substitute_all(v::AbstractArray, rules) = [substitute_all(x, rules) for x in v]
-substitute_all(x::Subtype, rules::Collections) = substitute_all(x, Dict(rules))
-function substitute_all(x::Complex{Num}, rules::Collections)
-    return substitute_all(x.re, rules) + im * substitute_all(x.im, rules)
+function substitute_all(x::Subtype, rules::Collections; include_derivatives=true)
+    return substitute_all(x, Dict(rules); include_derivatives)
+end
+function substitute_all(x::Complex{Num}, rules::Collections; include_derivatives=true)
+    rules_dict = rules isa Dict ? rules : Dict(rules)
+    return substitute_all(x.re, rules_dict; include_derivatives) +
+           im * substitute_all(x.im, rules_dict; include_derivatives)
 end
 
 get_independent(x::Num, t::Num) = Num(get_independent(unwrap(x), t))
@@ -286,7 +358,7 @@ returned here.
 """
 function nonpolynomial_terms(x, vars)
     unwrapped = vars isa AbstractVector ? unwrap.(vars) : [unwrap(vars)]
-    return unique(collect_nonpolynomial!(BasicSymbolic[], unwrap(x), unwrapped))
+    return unique(collect_nonpolynomial!(SymbolicNode[], unwrap(x), unwrapped))
 end
 function nonpolynomial_terms(eq::Equation, vars)
     return unique(
@@ -303,9 +375,11 @@ Return true if `x` is a polynomial in `vars` and their derivatives, i.e. if it h
 is_polynomial(x, vars) = isempty(nonpolynomial_terms(x, vars))
 
 "Return true if `x` is one of `vars` or contains one of them as a subexpression."
-contains_variable(x, vars) = any(v -> isequal(x, v), vars)
+@inline _in_vars(x, vars::AbstractSet) = x in vars
+@inline _in_vars(x, vars) = any(v -> isequal(x, v), vars)
+contains_variable(x, vars) = _in_vars(x, vars)
 function contains_variable(x::BasicSymbolic, vars)
-    any(v -> isequal(x, v), vars) && return true
+    _in_vars(x, vars) && return true
     SymbolicUtils.iscall(x) || return false
     return any(arg -> contains_variable(arg, vars), arguments(x))
 end

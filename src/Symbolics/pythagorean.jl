@@ -14,7 +14,44 @@ collapse_pythagorean(x::Num) = Num(collapse_pythagorean(unwrap(x)))
 function collapse_pythagorean(x::Equation)
     return Equation(collapse_pythagorean(x.lhs), collapse_pythagorean(x.rhs))
 end
-collapse_pythagorean(x::SymbolicNode) = Postwalk(collapse_pythagorean_sum)(x)
+function collapse_pythagorean(x::SymbolicNode)
+    return @match x begin
+        BSImpl.AddMul(; variant) => begin
+            args = arguments(x)
+            changed = false
+            mapped = Vector{SymbolicNode}(undef, length(args))
+            @inbounds for i in eachindex(args)
+                new_arg = collapse_pythagorean(args[i])
+                mapped[i] = new_arg
+                changed |= (new_arg !== args[i])
+            end
+            rebuilt = if !changed
+                x
+            elseif variant === AddMulVariant.ADD
+                add_worker(NUM_VARTYPE, mapped)
+            else
+                mul_worker(NUM_VARTYPE, mapped)
+            end
+            variant === AddMulVariant.ADD ? collapse_pythagorean_sum(rebuilt) : rebuilt
+        end
+        BSImpl.Div(; num, den) => begin
+            n2 = collapse_pythagorean(num)
+            d2 = collapse_pythagorean(den)
+            (n2 === num && d2 === den) ? x : n2 / d2
+        end
+        BSImpl.Term(; f, args) => begin
+            changed = false
+            mapped = Vector{SymbolicNode}(undef, length(args))
+            @inbounds for i in eachindex(args)
+                new_arg = collapse_pythagorean(args[i])
+                mapped[i] = new_arg
+                changed |= (new_arg !== args[i])
+            end
+            changed ? SymbolicUtils.maketerm(SymbolicNode, f, mapped, nothing) : x
+        end
+        _ => x
+    end
+end
 
 """
 One way to read summand `summand` of a sum as `coefficient * f(argument)^2`, with `f` the
@@ -114,8 +151,9 @@ function collapse_pythagorean_sum(x::SymbolicNode)
         partner = 0
         coefficient = SYMBOLIC_ONE
         for split in view(splits, first_split:(next_split - 1))
-            haskey(candidates, partner_key(split)) || continue
-            for j in candidates[partner_key(split)]
+            js = get(candidates, partner_key(split), nothing)
+            isnothing(js) && continue
+            for j in js
                 taken[j] && continue
                 partner = j
                 break

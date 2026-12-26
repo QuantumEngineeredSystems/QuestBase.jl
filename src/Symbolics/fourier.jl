@@ -49,11 +49,15 @@ coefficient determinant), and identities such as the Pythagorean `cos(ωt)² + s
 can survive in them. Reduce the denominator on its own with [`trig_reduce`](@ref) and leave
 the numerator untouched. Trig-free denominators are returned unchanged.
 """
+@noinline function _reduce_trig_denominator(num::SymbolicNode, den::SymbolicNode)
+    return num / unwrap(trig_reduce(Num(den)))
+end
+
 reduce_denominator(x::Num) = Num(reduce_denominator(unwrap(x)))
 function reduce_denominator(x::SymbolicNode)
     return @match x begin
         BSImpl.Div(; num, den) =>
-            contains_trig(den) ? num / unwrap(trig_reduce(Num(den))) : x
+            contains_trig(den) ? _reduce_trig_denominator(num, den) : x
         _ => x
     end
 end

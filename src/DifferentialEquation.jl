@@ -43,7 +43,7 @@ mutable struct DifferentialEquation
     function DifferentialEquation(eqs)
         return new(
             eqs,
-            OrderedDict(var => OrderedSet() for var in keys(eqs)),
+            OrderedDict{Num,OrderedSet{Num}}(var => OrderedSet{Num}() for var in keys(eqs)),
             OrderedDict{Num,Tuple{Num,Num}}(),
             nothing,
         )
@@ -161,16 +161,56 @@ DifferentialEquation(eq, var::Complex{Num}) = DifferentialEquation([eq], [var])
 natural_variable(a::Complex{Num}) = Num(only(arguments(unwrap(a.re))))
 
 "`expr` with cosines and sines of negative arguments, such as `sin(-ωt)`, made even and odd."
-function trig_parity(expr)
-    flip = Postwalk() do x
-        iscall(x) && operation(x) in (cos, sin) || return x
-        arg = only(arguments(x))
-        iscall(arg) && operation(arg) === (*) || return x
-        any(a -> (v=unwrap_const(a); v isa Real && v < 0), arguments(arg)) || return x
-        return operation(x) === cos ? cos(-arg) : -sin(-arg)
+function _trig_parity(x::SymbolicNode)
+    return @match x begin
+        BSImpl.AddMul(; variant) => begin
+            args = arguments(x)
+            changed = false
+            mapped = Vector{SymbolicNode}(undef, length(args))
+            @inbounds for i in eachindex(args)
+                a = _trig_parity(args[i])
+                mapped[i] = a
+                changed |= (a !== args[i])
+            end
+            !changed && return x
+            if variant === AddMulVariant.ADD
+                add_worker(NUM_VARTYPE, mapped)
+            else
+                mul_worker(NUM_VARTYPE, mapped)
+            end
+        end
+        BSImpl.Div(; num, den) => begin
+            n2 = _trig_parity(num)
+            d2 = _trig_parity(den)
+            (n2 === num && d2 === den) ? x : n2 / d2
+        end
+        BSImpl.Term(; f, args) => begin
+            changed = false
+            mapped = Vector{SymbolicNode}(undef, length(args))
+            @inbounds for i in eachindex(args)
+                a = _trig_parity(args[i])
+                mapped[i] = a
+                changed |= (a !== args[i])
+            end
+            rebuilt =
+                changed ? SymbolicUtils.maketerm(SymbolicNode, f, mapped, nothing) : x
+            if (f === cos || f === sin) && length(mapped) == 1
+                arg = mapped[1]
+                if iscall(arg) &&
+                    operation(arg) === (*) &&
+                    any(
+                        a -> isconst(a) && is_negative_real(unwrap_const(a)),
+                        arguments(arg),
+                    )
+                    return f === cos ? cos(-arg) : -sin(-arg)
+                end
+            end
+            rebuilt
+        end
+        _ => x
     end
-    return wrap(flip(unwrap(expr)))
 end
+trig_parity(expr) = wrap(_trig_parity(unwrap(expr)))
 
 "The real and imaginary parts of an equation, or only its real part if it is real."
 complex_equation(eq::Equation) = Equation[eq]
@@ -202,7 +242,10 @@ function Base.show(io::IO, diff_eq::DifferentialEquation)
         print(io, var, " => ", join(string.(harmonics), ", "), ";   ")
     end
     println(io, "\n")
-    return [println(io, eq) for eq in values(diff_eq.equations)]
+    for eq in values(diff_eq.equations)
+        println(io, eq)
+    end
+    return nothing
 end
 
 """
@@ -241,8 +284,8 @@ Check if all equations in `diff_eom` are harmonic with respect to `t`. The funct
 differential equation system `diff_eom` and a variable `t`, and returns `true` if all equations
 are harmonic with respect to `t`, otherwise it returns `false`.
 """
-QuestBase.is_harmonic(diff_eom::DifferentialEquation, t::Num)::Bool =
-    all([is_harmonic(eq, t) for eq in values(diff_eom.equations)])
+is_harmonic(diff_eom::DifferentialEquation, t::Num)::Bool =
+    all(eq -> is_harmonic(eq, t), values(diff_eom.equations))
 
 """
 $(TYPEDSIGNATURES)
@@ -257,7 +300,7 @@ function nonpolynomial_terms(diff_eom::DifferentialEquation)
         reduce(
             vcat,
             [nonpolynomial_terms(eq, vars) for eq in values(diff_eom.equations)];
-            init=BasicSymbolic[],
+            init=SymbolicNode[],
         ),
     )
 end

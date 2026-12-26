@@ -340,7 +340,8 @@ end
 function dense_combination(::Type{R}, combination::AtomCombination, n::Int) where {R}
     vector = zeros(R, n)
     for (index, coefficient) in combination
-        vector[index] = with_const(R, coefficient)
+        vector[index] =
+            R <: Rational ? with_exact(R, coefficient) : with_const(R, coefficient)
     end
     return vector
 end
@@ -362,9 +363,14 @@ end
 function ProjectionProblem{R}(scanned::ScannedExpression) where {R}
     nf = length(scanned.frequencies.atoms)
     np = length(scanned.phases.atoms)
+    coeffs = if R <: Rational
+        R[with_exact(R, addend.coefficient) for addend in scanned.addends]
+    else
+        R[with_const(R, addend.coefficient) for addend in scanned.addends]
+    end
     return ProjectionProblem{R}(
         scanned.addends,
-        R[with_const(R, addend.coefficient) for addend in scanned.addends],
+        coeffs,
         [trig_spectrum(R, factor, nf, np) for factor in scanned.trig_factors],
         [
             DenseTarget{R}(target.kind, dense_combination(R, target.frequency, nf)) for
@@ -375,6 +381,9 @@ function ProjectionProblem{R}(scanned::ScannedExpression) where {R}
     )
 end
 
+@noinline _with_problem_typed(::Type{R}, f::F, scanned::ScannedExpression) where {R,F} =
+    f(ProjectionProblem{R}(scanned))
+
 """
     with_problem(f, scanned)
 
@@ -384,11 +393,11 @@ Each branch names its type, so `f` is compiled for every one and the call stays 
 function with_problem(f::F, scanned::ScannedExpression) where {F}
     kind = scanned.numeric_kind
     if kind.inexact
-        kind.big && return f(ProjectionProblem{BigFloat}(scanned))
-        return f(ProjectionProblem{Float64}(scanned))
+        kind.big && return _with_problem_typed(BigFloat, f, scanned)
+        return _with_problem_typed(Float64, f, scanned)
     end
-    kind.big && return f(ProjectionProblem{Rational{BigInt}}(scanned))
-    return f(ProjectionProblem{Rational{Int}}(scanned))
+    kind.big && return _with_problem_typed(Rational{BigInt}, f, scanned)
+    return _with_problem_typed(Rational{Int}, f, scanned)
 end
 
 "The constant `x`, with integer-valued rationals stored as integers."
@@ -784,8 +793,8 @@ function fourier_series(
     components = FourierComponent[]
     ordered = vcat(filter(iszero, keys_sorted), filter(!iszero, keys_sorted))
     for ν in ordered
-        cosine = Num(grouped_sum(get(cosines, ν, DenominatorGroups{R}())))
-        sine = Num(grouped_sum(get(sines, ν, DenominatorGroups{R}())))
+        cosine = haskey(cosines, ν) ? Num(grouped_sum(cosines[ν])) : Num(SYMBOLIC_ZERO)
+        sine = haskey(sines, ν) ? Num(grouped_sum(sines[ν])) : Num(SYMBOLIC_ZERO)
         isequal(cosine, 0) && isequal(sine, 0) && continue
         push!(
             components,

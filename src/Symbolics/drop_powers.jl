@@ -54,7 +54,7 @@ function monomial_degree(factors, vars::Set{SymbolicNode})
         base, exponent = base_exponent(factor)
         base in vars || continue
         isconst(exponent) || return degree, false
-        degree += with_const(Rational{Int}, exponent)
+        degree += to_rational_int(unwrap_const(exponent))
     end
     return degree, true
 end
@@ -93,9 +93,9 @@ expression is a single factor that is not a variable.
 function power_degree_bound(
     base::SymbolicNode, @nospecialize(exponent), vars::Set{SymbolicNode}
 )
-    base in vars && return max(with_number(Rational{Int}, exponent), 0//1)
+    base in vars && return max(to_rational_int(exponent), 0//1)
     with_number(is_expanded_power, exponent) || return 0//1
-    return with_number(Rational{Int}, exponent) * degree_bound(base, vars)
+    return to_rational_int(exponent) * degree_bound(base, vars)
 end
 
 "Return true if expansion distributes the power `value` over the terms of its base."
@@ -134,5 +134,5 @@ function power_of(x::SymbolicNode, y::SymbolicNode)
     base, exponent = base_exponent(x)
     isequal(base, y) || return 0//1
     isconst(exponent) || throw(ArgumentError("The power of $y in $x is not a number."))
-    return with_const(Rational{Int}, exponent)
+    return to_rational_int(unwrap_const(exponent))
 end
