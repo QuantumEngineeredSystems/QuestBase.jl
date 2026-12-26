@@ -1,16 +1,15 @@
 module QuestBase
 
-using DocStringExtensions
-using Nemo: Nemo, QQ, QQFieldElem, QQMPolyRing, QQMPolyRingElem
+using DocStringExtensions: TYPEDSIGNATURES, TYPEDEF, TYPEDFIELDS, SIGNATURES
 using OrderedCollections: OrderedCollections, OrderedDict, OrderedSet
 using LinearAlgebra: LinearAlgebra
 using Moshi.Match: @match
+using PrecompileTools: @compile_workload
 
 using SymbolicUtils:
     SymbolicUtils,
     AddMulVariant,
     BSImpl,
-    Postwalk,
     BasicSymbolic,
     isadd,
     ismul,
@@ -49,5 +48,6 @@ include("DifferentialEquation.jl")
 include("Variables.jl")
 include("HarmonicVariable.jl")
 include("HarmonicEquation.jl")
+include("precompile.jl")
 
 end

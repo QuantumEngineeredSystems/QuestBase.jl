@@ -33,21 +33,20 @@ mutable struct HarmonicEquation{T}
         variables::Vector{HarmonicVariable},
         nat_eq::DifferentialEquation,
     )
-        return (
-            x=new{DifferentialEquation}(
-                equations,
-                variables,
-                Num[],
-                dummy_symbolic_Jacobian(length(variables)),
-                zeros(Num, length(equations), 0),
-                harmonic_ansatz(variables),
-                unprobed_ansatz(harmonic_ansatz(variables), 0),
-                Num[],
-                nat_eq,
-            );
-            x.parameters=harmonic_parameters(x);
-            x
+        ansatz = harmonic_ansatz(variables)
+        x = new{DifferentialEquation}(
+            equations,
+            variables,
+            Num[],
+            dummy_symbolic_Jacobian(length(variables)),
+            zeros(Num, length(equations), 0),
+            ansatz,
+            unprobed_ansatz(ansatz, 0),
+            Num[],
+            nat_eq,
         )
+        x.parameters = harmonic_parameters(x)
+        return x
     end
     function HarmonicEquation(
         equations::Vector{Equation},
@@ -55,14 +54,15 @@ mutable struct HarmonicEquation{T}
         parameters::Vector{Num},
         source_equations::DifferentialEquation,
     )
+        ansatz = harmonic_ansatz(variables)
         return new{DifferentialEquation}(
             equations,
             variables,
             parameters,
             dummy_symbolic_Jacobian(length(variables)),
             zeros(Num, length(equations), 0),
-            harmonic_ansatz(variables),
-            unprobed_ansatz(harmonic_ansatz(variables), 0),
+            ansatz,
+            unprobed_ansatz(ansatz, 0),
             Num[],
             source_equations,
         )
@@ -120,16 +120,22 @@ $(TYPEDSIGNATURES)
 The `ansatz_probe` of an `ansatz` that no probe enters, with `columns` columns.
 """
 function unprobed_ansatz(ansatz::Dict{Num,Vector{FourierComponent}}, columns::Int)
-    return Dict(
-        x => FourierComponent[
+    out = Dict{Num,Matrix{FourierComponent}}()
+    sizehint!(out, length(ansatz))
+    for (x, series) in ansatz
+        out[x] = FourierComponent[
             FourierComponent(c.frequency, Num(0), Num(0)) for c in series, _ in 1:columns
-        ] for (x, series) in ansatz
-    )
+        ]
+    end
+    return out
 end
 
 function substitute_all(c::FourierComponent, rules)
-    terms = (c.frequency, c.cosine, c.sine)
-    return FourierComponent((Num(substitute_all(unwrap(x), rules)) for x in terms)...)
+    return FourierComponent(
+        Num(substitute_all(unwrap(c.frequency), rules)),
+        Num(substitute_all(unwrap(c.cosine), rules)),
+        Num(substitute_all(unwrap(c.sine), rules)),
+    )
 end
 
 """
@@ -180,7 +186,10 @@ function Base.show(io::IO, eom::HarmonicEquation)
     println(io, "Parameters: ", join(string.(eom.parameters), ", "))
     println(io, "\nHarmonic ansatz: ", show_ansatz(eom))
     println(io, "\nHarmonic equations:")
-    return [println(io, "\n", eq) for eq in eom.equations]
+    for eq in eom.equations
+        println(io, "\n", eq)
+    end
+    return nothing
 end
 
 """Gives the full harmonic ansatz used to construct `eom`."""
@@ -216,14 +225,24 @@ untouched. Symbolic expressions are immutable and shared; unlike `deepcopy`, thi
 rebuild every expression tree.
 """
 function Base.copy(eom::HarmonicEquation)
+    ansatz = Dict{Num,Vector{FourierComponent}}()
+    sizehint!(ansatz, length(eom.ansatz))
+    for (x, series) in eom.ansatz
+        ansatz[x] = copy(series)
+    end
+    ansatz_probe = Dict{Num,Matrix{FourierComponent}}()
+    sizehint!(ansatz_probe, length(eom.ansatz_probe))
+    for (x, series) in eom.ansatz_probe
+        ansatz_probe[x] = copy(series)
+    end
     return HarmonicEquation(
         copy(eom.equations),
         map(copy, eom.variables),
         copy(eom.parameters),
         copy(eom.jacobian),
         copy(eom.probe),
-        Dict(x => copy(series) for (x, series) in eom.ansatz),
-        Dict(x => copy(series) for (x, series) in eom.ansatz_probe),
+        ansatz,
+        ansatz_probe,
         copy_source(eom.source_equations),
         copy(eom.last_order),
     )
@@ -293,20 +312,23 @@ of the `DifferentialEquation` method, because downstream code reads the vector f
 left-hand sides.
 """
 function rearrange!(eom::HarmonicEquation, new_rhs::Vector{Num})
-    # the equations are linear in `new_rhs`, `A ẋ + r = 0`, and solve to `ẋ = -A⁻¹ r`. A force
-    # turns `r` into `r - F f`, so that the probe `F` turns into `-A⁻¹ F`
-    still = Dict{Num,Num}(x => 0 for x in new_rhs)
-    homogeneous = Num[
-        eq.lhs - eq.rhs - Num(substitute_all(unwrap(eq.lhs - eq.rhs), still)) for
-        eq in eom.equations
-    ]
-    columns = map(axes(eom.probe, 2)) do j
-        forced = Equation[h - F ~ 0 for (h, F) in zip(homogeneous, eom.probe[:, j])]
-        return -solve_linear_system(forced, new_rhs)
+    if size(eom.probe, 2) > 0
+        # the equations are linear in `new_rhs`, `A ẋ + r = 0`, and solve to `ẋ = -A⁻¹ r`. A force
+        # turns `r` into `r - F f`, so that the probe `F` turns into `-A⁻¹ F`
+        still = Dict{Num,Num}(x => Num(0) for x in new_rhs)
+        diffs = SymbolicNode[unwrap(eq.lhs - eq.rhs) for eq in eom.equations]
+        zeroed = substitute_all(diffs, still)
+        homogeneous = Num[Num(d) - Num(z) for (d, z) in zip(diffs, zeroed)]
+        columns = map(axes(eom.probe, 2)) do j
+            forced = Equation[
+                h - F ~ 0 for (h, F) in zip(homogeneous, view(eom.probe, :, j))
+            ]
+            return -solve_linear_system(forced, new_rhs)
+        end
+        eom.probe = Num[
+            columns[j][i] for i in eachindex(eom.equations), j in eachindex(columns)
+        ]
     end
-    eom.probe = Num[
-        columns[j][i] for i in eachindex(eom.equations), j in eachindex(columns)
-    ]
     eom.equations = solve_linear_system(eom.equations, new_rhs) .~ new_rhs
     return eom
 end

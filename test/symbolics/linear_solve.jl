@@ -141,3 +141,14 @@ end
     @eqtest lhs[1] == u1 * cos(ω * t) - v1 * sin(ω * t)
     @eqtest lhs[2] == u1 * sin(ω * t) + v1 * cos(ω * t)
 end
+
+@testset "inexact floating-point coefficients" begin
+    @variables u v a b
+    eqs = [-1.0 * u + 0.5 * v ~ a, 2.0 * u + 1.0 * v ~ b]
+    sol = fraction_free_linear_solve(eqs, [u, v])
+    subs = Dict(a => 3.0, b => 4.0)
+    u_val = Symbolics.value(Symbolics.substitute(sol[1], subs))
+    v_val = Symbolics.value(Symbolics.substitute(sol[2], subs))
+    @test isapprox(u_val, -0.5; atol=1e-12)
+    @test isapprox(v_val, 5.0; atol=1e-12)
+end

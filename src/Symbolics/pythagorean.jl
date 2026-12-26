@@ -14,7 +14,103 @@ collapse_pythagorean(x::Num) = Num(collapse_pythagorean(unwrap(x)))
 function collapse_pythagorean(x::Equation)
     return Equation(collapse_pythagorean(x.lhs), collapse_pythagorean(x.rhs))
 end
-collapse_pythagorean(x::SymbolicNode) = Postwalk(collapse_pythagorean_sum)(x)
+function _has_squared_trig_key(k::SymbolicNode)::Bool
+    is_squared_trig(k) && return true
+    return @match k begin
+        BSImpl.AddMul(; dict, variant) && if variant === AddMulVariant.MUL
+        end => begin
+            for (base, exponent) in dict
+                if is_trig_call(base) && exponent isa Int && exponent == 2
+                    return true
+                end
+            end
+            false
+        end
+        _ => false
+    end
+end
+
+function collapse_pythagorean(x::SymbolicNode)
+    return @match x begin
+        BSImpl.AddMul(; coeff, dict, variant) => begin
+            mapped = nothing
+            seen = 0
+            for (k, v) in dict
+                new_k = collapse_pythagorean(k)
+                if new_k !== k && mapped === nothing
+                    mapped = Vector{SymbolicNode}()
+                    sizehint!(mapped, length(dict) + 1)
+                    if variant === AddMulVariant.ADD
+                        _iszero_val(coeff) || push!(mapped, _constant_node(coeff))
+                    else
+                        _isone_val(coeff) || push!(mapped, _constant_node(coeff))
+                    end
+                    idx = 0
+                    for (pk, pv) in dict
+                        idx == seen && break
+                        idx += 1
+                        push!(
+                            mapped,
+                            if variant === AddMulVariant.ADD
+                                _isone_val(pv) ? pk : _constant_node(pv) * pk
+                            else
+                                _isone_val(pv) ? pk : pk^_constant_node(pv)
+                            end,
+                        )
+                    end
+                end
+                if mapped !== nothing
+                    push!(
+                        mapped,
+                        if variant === AddMulVariant.ADD
+                            _isone_val(v) ? new_k : _constant_node(v) * new_k
+                        else
+                            _isone_val(v) ? new_k : new_k^_constant_node(v)
+                        end,
+                    )
+                end
+                seen += 1
+            end
+            rebuilt = if mapped === nothing
+                x
+            elseif variant === AddMulVariant.ADD
+                add_worker(NUM_VARTYPE, mapped)
+            else
+                mul_worker(NUM_VARTYPE, mapped)
+            end
+            variant === AddMulVariant.ADD ? collapse_pythagorean_sum(rebuilt) : rebuilt
+        end
+        BSImpl.Div(; num, den) => begin
+            n2 = collapse_pythagorean(num)
+            d2 = collapse_pythagorean(den)
+            (n2 === num && d2 === den) ? x : n2 / d2
+        end
+        BSImpl.Term(; f, args) => begin
+            mapped = nothing
+            @inbounds for i in eachindex(args)
+                a = args[i]
+                new_arg = collapse_pythagorean(a)
+                if new_arg !== a
+                    if mapped === nothing
+                        mapped = Vector{SymbolicNode}(undef, length(args))
+                        for j in 1:(i - 1)
+                            mapped[j] = args[j]
+                        end
+                    end
+                    mapped[i] = new_arg
+                elseif mapped !== nothing
+                    mapped[i] = new_arg
+                end
+            end
+            if mapped === nothing
+                x
+            else
+                SymbolicUtils.maketerm(SymbolicNode, f, mapped, nothing)
+            end
+        end
+        _ => x
+    end
+end
 
 """
 One way to read summand `summand` of a sum as `coefficient * f(argument)^2`, with `f` the
@@ -87,6 +183,22 @@ expressions, so hashing the argument and coefficient is cheap. Summands are visi
 and each pairs with the earliest summand still free, which keeps the result deterministic.
 """
 function collapse_pythagorean_sum(x::SymbolicNode)
+    has_candidate = @match x begin
+        BSImpl.AddMul(; dict, variant) && if variant === AddMulVariant.ADD
+        end => begin
+            length(dict) > 1 || return x
+            found = false
+            for k in keys(dict)
+                if _has_squared_trig_key(k)
+                    found = true
+                    break
+                end
+            end
+            found
+        end
+        _ => return x
+    end
+    has_candidate || return x
     summands = summands_of(x)
     length(summands) > 1 || return x
     splits = SquaredTrig[]
@@ -114,8 +226,9 @@ function collapse_pythagorean_sum(x::SymbolicNode)
         partner = 0
         coefficient = SYMBOLIC_ONE
         for split in view(splits, first_split:(next_split - 1))
-            haskey(candidates, partner_key(split)) || continue
-            for j in candidates[partner_key(split)]
+            js = get(candidates, partner_key(split), nothing)
+            isnothing(js) && continue
+            for j in js
                 taken[j] && continue
                 partner = j
                 break

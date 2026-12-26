@@ -43,7 +43,7 @@ mutable struct DifferentialEquation
     function DifferentialEquation(eqs)
         return new(
             eqs,
-            OrderedDict(var => OrderedSet() for var in keys(eqs)),
+            OrderedDict{Num,OrderedSet{Num}}(var => OrderedSet{Num}() for var in keys(eqs)),
             OrderedDict{Num,Tuple{Num,Num}}(),
             nothing,
         )
@@ -161,16 +161,36 @@ DifferentialEquation(eq, var::Complex{Num}) = DifferentialEquation([eq], [var])
 natural_variable(a::Complex{Num}) = Num(only(arguments(unwrap(a.re))))
 
 "`expr` with cosines and sines of negative arguments, such as `sin(-ωt)`, made even and odd."
-function trig_parity(expr)
-    flip = Postwalk() do x
-        iscall(x) && operation(x) in (cos, sin) || return x
-        arg = only(arguments(x))
-        iscall(arg) && operation(arg) === (*) || return x
-        any(a -> (v=unwrap_const(a); v isa Real && v < 0), arguments(arg)) || return x
-        return operation(x) === cos ? cos(-arg) : -sin(-arg)
+function _trig_parity(x::SymbolicNode)
+    return @match x begin
+        BSImpl.AddMul(;) || BSImpl.Div(;) => apply_termwise(_trig_parity, x)
+        BSImpl.Term(; f, args) => begin
+            changed = false
+            mapped = Vector{SymbolicNode}(undef, length(args))
+            @inbounds for i in eachindex(args)
+                a = _trig_parity(args[i])
+                mapped[i] = a
+                changed |= (a !== args[i])
+            end
+            rebuilt =
+                changed ? SymbolicUtils.maketerm(SymbolicNode, f, mapped, nothing) : x
+            if (f === cos || f === sin) && length(mapped) == 1
+                arg = mapped[1]
+                if iscall(arg) &&
+                    operation(arg) === (*) &&
+                    any(
+                        a -> isconst(a) && is_negative_real(unwrap_const(a)),
+                        arguments(arg),
+                    )
+                    return f === cos ? cos(-arg) : -sin(-arg)
+                end
+            end
+            rebuilt
+        end
+        _ => x
     end
-    return wrap(flip(unwrap(expr)))
 end
+trig_parity(expr) = wrap(_trig_parity(unwrap(expr)))
 
 "The real and imaginary parts of an equation, or only its real part if it is real."
 complex_equation(eq::Equation) = Equation[eq]
@@ -202,7 +222,10 @@ function Base.show(io::IO, diff_eq::DifferentialEquation)
         print(io, var, " => ", join(string.(harmonics), ", "), ";   ")
     end
     println(io, "\n")
-    return [println(io, eq) for eq in values(diff_eq.equations)]
+    for eq in values(diff_eq.equations)
+        println(io, eq)
+    end
+    return nothing
 end
 
 """
@@ -241,8 +264,8 @@ Check if all equations in `diff_eom` are harmonic with respect to `t`. The funct
 differential equation system `diff_eom` and a variable `t`, and returns `true` if all equations
 are harmonic with respect to `t`, otherwise it returns `false`.
 """
-QuestBase.is_harmonic(diff_eom::DifferentialEquation, t::Num)::Bool =
-    all([is_harmonic(eq, t) for eq in values(diff_eom.equations)])
+is_harmonic(diff_eom::DifferentialEquation, t::Num)::Bool =
+    all(eq -> is_harmonic(eq, t), values(diff_eom.equations))
 
 """
 $(TYPEDSIGNATURES)
@@ -257,7 +280,7 @@ function nonpolynomial_terms(diff_eom::DifferentialEquation)
         reduce(
             vcat,
             [nonpolynomial_terms(eq, vars) for eq in values(diff_eom.equations)];
-            init=BasicSymbolic[],
+            init=SymbolicNode[],
         ),
     )
 end
@@ -295,7 +318,14 @@ function add_harmonic!(diff_eom::DifferentialEquation, var::Num, ω)
     haskey(diff_eom.harmonics, var) ||
         throw(ArgumentError("$var is not a natural variable of the system: \
             $(join(natural_variables(diff_eom), ", "))."))
-    push!.(Ref(diff_eom.harmonics[var]), ω)
+    harmonics = diff_eom.harmonics[var]
+    if ω isa Union{Num,Number,BasicSymbolic}
+        push!(harmonics, ω)
+    else
+        for h in ω
+            push!(harmonics, h)
+        end
+    end
     return nothing
 end
 
@@ -326,13 +356,40 @@ function derivative_orders(diff_eom::DifferentialEquation)
     return derivative_orders(collect(values(diff_eom.equations)), get_variables(diff_eom))
 end
 
+function _scan_derivatives!(orders::OrderedDict{Num,Int}, node::SymbolicNode)
+    @match node begin
+        BSImpl.Const(;) || BSImpl.Sym(;) => return nothing
+        BSImpl.AddMul(; dict) => for k in keys(dict)
+            _scan_derivatives!(orders, k)
+        end
+        BSImpl.Div(; num, den) => begin
+            _scan_derivatives!(orders, num)
+            _scan_derivatives!(orders, den)
+        end
+        BSImpl.Term(; f, args) => if f isa Differential
+            x = Num(only(args))
+            prev = get(orders, x, -1)
+            prev >= 0 && (orders[x] = max(prev, f.order))
+        else
+            for a in args
+                _scan_derivatives!(orders, a)
+            end
+        end
+        _ => if iscall(node)
+            for a in arguments(node)
+                _scan_derivatives!(orders, a)
+            end
+        end
+    end
+    return nothing
+end
+
 "The order of the highest derivative of each of `vars` in the equations `eqs`."
 function derivative_orders(eqs::Vector{Equation}, vars::Vector{Num})
     orders = OrderedDict{Num,Int}(x => 0 for x in vars)
-    for eq in eqs, node in Symbolics.get_variables(eq.lhs - eq.rhs)
-        is_derivative(node) || continue
-        x = Num(only(arguments(node)))
-        haskey(orders, x) && (orders[x] = max(orders[x], count_derivatives(node)))
+    for eq in eqs
+        _scan_derivatives!(orders, unwrap(eq.lhs))
+        _scan_derivatives!(orders, unwrap(eq.rhs))
     end
     return orders
 end

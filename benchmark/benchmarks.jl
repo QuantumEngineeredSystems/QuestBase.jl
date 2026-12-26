@@ -2,7 +2,7 @@ using BenchmarkTools
 using QuestBase
 using QuestBase:
     expand_fraction,
-    _apply_termwise,
+    apply_termwise,
     simplify_complex,
     get_independent,
     get_all_terms,
@@ -46,13 +46,13 @@ SUITE["symbolic_utils"]["expand_fraction"] = @benchmarkable expand_fraction(
     $(unwrap((a^2 + b * c + a * b^2 + c^3) / (a + b)))
 )
 
-SUITE["symbolic_utils"]["_apply_termwise_add"] = @benchmarkable _apply_termwise(
+SUITE["symbolic_utils"]["apply_termwise_add"] = @benchmarkable apply_termwise(
     simplify_complex, $(unwrap(a^2 + b * c + a * b^2 + c^3 + a * b * c))
 )
-SUITE["symbolic_utils"]["_apply_termwise_mul"] = @benchmarkable _apply_termwise(
+SUITE["symbolic_utils"]["apply_termwise_mul"] = @benchmarkable apply_termwise(
     simplify_complex, $(unwrap(a * b * c * (a + b) * (b + c)))
 )
-SUITE["symbolic_utils"]["_apply_termwise_div"] = @benchmarkable _apply_termwise(
+SUITE["symbolic_utils"]["apply_termwise_div"] = @benchmarkable apply_termwise(
     simplify_complex, $(unwrap((a^2 + b * c + c^3) / (a * b + c^2)))
 )
 

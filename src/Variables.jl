@@ -25,7 +25,7 @@ ever read that binding, since it lands in `QuestBase` rather than in the caller'
 and evaluating into a closed module makes the package impossible to precompile with a
 workload: `@compile_workload` runs the very code that creates these variables.
 """
-declare_variable(name::String) = Symbolics.variable(Symbol(name))
+declare_variable(name::String) = Symbolics.variable(Symbol(name))::Num
 
 declare_variable(x::Num) = declare_variable(string(x))
 

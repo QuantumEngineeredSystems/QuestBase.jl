@@ -96,6 +96,193 @@ function with_exact(f::F, x::SymbolicNode) where {F}
     end
 end
 
+"Convert an exact or floating real number payload to `Rational{Int}` without touching Irrational/Complex branches."
+function to_rational_int(@nospecialize(value))::Rational{Int}
+    return @match value begin
+        n::Int => Rational{Int}(n)
+        n::Rational{Int} => n
+        n::Float64 => Rational{Int}(n)
+        n::BigInt => Rational{Int}(n)
+        n::Rational{BigInt} => Rational{Int}(n)
+        n::BigFloat => Rational{Int}(n)
+        n::Float32 => Rational{Int}(n)
+        n::Bool => Rational{Int}(n)
+        _ => throw(ArgumentError("Unsupported exponent $value of type $(typeof(value))."))
+    end
+end
+
+@inline function _iszero_val(@nospecialize(v))::Bool
+    v isa Int && return v == 0
+    v isa Float64 && return v == 0.0
+    v isa Rational{Int} && return iszero(v)
+    v isa Bool && return !v
+    v isa BigInt && return iszero(v)
+    v isa Rational{BigInt} && return iszero(v)
+    v isa BigFloat && return iszero(v)
+    v isa Float32 && return v == 0.0f0
+    v isa Complex{Int} && return iszero(v)
+    v isa ComplexF64 && return iszero(v)
+    v isa Complex{Bool} && return iszero(v)
+    v isa Complex{Rational{Int}} && return iszero(v)
+    return false
+end
+
+@inline function _isone_val(@nospecialize(v))::Bool
+    v isa Int && return v == 1
+    v isa Float64 && return v == 1.0
+    v isa Rational{Int} && return isone(v)
+    v isa Bool && return v
+    v isa BigInt && return isone(v)
+    v isa Rational{BigInt} && return isone(v)
+    v isa BigFloat && return isone(v)
+    v isa Float32 && return v == 1.0f0
+    v isa Complex{Int} && return isone(v)
+    v isa ComplexF64 && return isone(v)
+    v isa Complex{Bool} && return isone(v)
+    v isa Complex{Rational{Int}} && return isone(v)
+    return false
+end
+
+@inline function _is_distributed_power(@nospecialize(v))::Bool
+    return (v isa Int && v > 1) || (v isa BigInt && v > 1)
+end
+
+@inline function _is_inverse_power(@nospecialize(v))::Bool
+    return (v isa Int && v < 0) || (v isa BigInt && v < 0)
+end
+
+@inline function _is_expanded_power(@nospecialize(v))::Bool
+    return (v isa Int && v > 0) || (v isa BigInt && v > 0) || (v isa Bool && v)
+end
+
+@inline function _is_nonneg_int(@nospecialize(v))::Bool
+    return (v isa Int && v >= 0) || (v isa BigInt && v >= 0) || (v isa Bool)
+end
+
+@inline function _repetitions(@nospecialize(v))::Int
+    v isa Int && return abs(v)
+    v isa BigInt && return Int(abs(v))
+    v isa Bool && return Int(v)
+    return throw(ArgumentError("Expected an integer power."))
+end
+
+@inline _constant_node(@nospecialize(v))::SymbolicNode = Const{NUM_VARTYPE}(v)
+
+@inline function _neg_constant_node_val(@nospecialize(v))::SymbolicNode
+    v isa Int && return Const{NUM_VARTYPE}(-v)
+    v isa Float64 && return Const{NUM_VARTYPE}(-v)
+    v isa Rational{Int} && return Const{NUM_VARTYPE}(-v)
+    v isa BigInt && return Const{NUM_VARTYPE}(-v)
+    v isa Rational{BigInt} && return Const{NUM_VARTYPE}(-v)
+    v isa BigFloat && return Const{NUM_VARTYPE}(-v)
+    v isa Float32 && return Const{NUM_VARTYPE}(-v)
+    v isa Bool && return Const{NUM_VARTYPE}(-v)
+    return with_number(x -> Const{NUM_VARTYPE}(-x), v)
+end
+
+@inline function _is_ring_coeff_val(@nospecialize(v))::Bool
+    return v isa Int ||
+           v isa Rational{Int} ||
+           v isa BigInt ||
+           v isa Rational{BigInt} ||
+           v isa Bool
+end
+
+"Return true if `x` is a plain symbol or non-power function call that can be placed directly into a `SymbolicUtils.Mul` power dictionary."
+function _is_plain_atom(x::SymbolicNode)::Bool
+    return @match x begin
+        BSImpl.Sym(;) => true
+        BSImpl.Term(; f) => f !== (^)
+        _ => false
+    end
+end
+
+"The number `value` in the narrowest type that holds it, as SymbolicUtils stores constants."
+number_value(value::Real) = value
+number_value(value::Rational) = isone(denominator(value)) ? numerator(value) : value
+
+"In-place sort of parallel `(keyhashes, keys, vals)` arrays by ascending `keyhashes`."
+function _sort_vecdict_arrays!(
+    kh::Vector{UInt},
+    ks::Vector{SymbolicNode},
+    vs::Vector{Number},
+    lo::Int=1,
+    hi::Int=length(kh),
+)
+    @inbounds while hi - lo >= 16
+        mid = (lo + hi) >>> 1
+        if kh[mid] < kh[lo]
+            kh[lo], kh[mid] = kh[mid], kh[lo]
+            ks[lo], ks[mid] = ks[mid], ks[lo]
+            vs[lo], vs[mid] = vs[mid], vs[lo]
+        end
+        if kh[hi] < kh[lo]
+            kh[lo], kh[hi] = kh[hi], kh[lo]
+            ks[lo], ks[hi] = ks[hi], ks[lo]
+            vs[lo], vs[hi] = vs[hi], vs[lo]
+        end
+        if kh[hi] < kh[mid]
+            kh[mid], kh[hi] = kh[hi], kh[mid]
+            ks[mid], ks[hi] = ks[hi], ks[mid]
+            vs[mid], vs[hi] = vs[hi], vs[mid]
+        end
+        pivot = kh[mid]
+        i = lo
+        j = hi
+        while true
+            while kh[i] < pivot
+                i += 1
+            end
+            while kh[j] > pivot
+                j -= 1
+            end
+            i >= j && break
+            kh[i], kh[j] = kh[j], kh[i]
+            ks[i], ks[j] = ks[j], ks[i]
+            vs[i], vs[j] = vs[j], vs[i]
+            i += 1
+            j -= 1
+        end
+        if j - lo < hi - j
+            _sort_vecdict_arrays!(kh, ks, vs, lo, j)
+            lo = j + 1
+        else
+            _sort_vecdict_arrays!(kh, ks, vs, j + 1, hi)
+            hi = j
+        end
+    end
+    @inbounds for i in (lo + 1):hi
+        h = kh[i]
+        k = ks[i]
+        v = vs[i]
+        j = i - 1
+        while j >= lo && kh[j] > h
+            kh[j + 1] = kh[j]
+            ks[j + 1] = ks[j]
+            vs[j + 1] = vs[j]
+            j -= 1
+        end
+        kh[j + 1] = h
+        ks[j + 1] = k
+        vs[j + 1] = v
+    end
+    return nothing
+end
+
+"Return true if `value` is a negative real number, without dynamic dispatch."
+function is_negative_real(@nospecialize(value))::Bool
+    return @match value begin
+        n::Int => n < 0
+        n::Float64 => n < 0
+        n::Rational{Int} => n < 0
+        n::BigInt => n < 0
+        n::Rational{BigInt} => n < 0
+        n::BigFloat => n < 0
+        n::Float32 => n < 0
+        _ => false
+    end
+end
+
 """
 Apply a function f on every member of a sum or a product.
 
@@ -104,14 +291,26 @@ Rebuilt with `add_worker`/`mul_worker`; folding with `sum` is `O(n²)`.
 function apply_termwise(f::F, x::SymbolicNode) where {F}
     return @match x begin
         BSImpl.AddMul(; variant) => begin
-            terms = SymbolicNode[f(arg) for arg in arguments(x)]
+            args = arguments(x)
+            changed = false
+            terms = Vector{SymbolicNode}(undef, length(args))
+            @inbounds for i in eachindex(args)
+                t = f(args[i])
+                terms[i] = t
+                changed |= (t !== args[i])
+            end
+            !changed && return x
             if variant === AddMulVariant.ADD
                 add_worker(NUM_VARTYPE, terms)
             else
                 mul_worker(NUM_VARTYPE, terms)
             end
         end
-        BSImpl.Div(; num, den) => apply_termwise(f, num) / apply_termwise(f, den)
+        BSImpl.Div(; num, den) => begin
+            n2 = apply_termwise(f, num)
+            d2 = apply_termwise(f, den)
+            (n2 === num && d2 === den) ? x : n2 / d2
+        end
         _ => f(x)
     end
 end
@@ -147,6 +346,25 @@ function deep_substitute(eq::Equation, ur::Dict)
 end
 deep_substitute(x, ::Dict) = x
 
+function _unwrap_rules_dict(rules::Dict)
+    unwrap_rules = Dict{Any,Any}()
+    sizehint!(unwrap_rules, length(rules))
+    for (k, v) in rules
+        unwrap_rules[unwrap(k)] = unwrap(v)
+    end
+    return unwrap_rules
+end
+
+function _substitute_all_prepared(
+    x::Subtype, rules::Dict, unwrap_rules::Dict, include_derivatives::Bool
+)
+    result = deep_substitute(x, unwrap_rules)
+    if include_derivatives
+        result = Symbolics.substitute_in_deriv(result, rules)
+    end
+    return result
+end
+
 """
 $(TYPEDSIGNATURES)
 
@@ -155,19 +373,34 @@ Perform substitutions in `rules` on `x`.
 `Symbolics.substitute_in_deriv`.
 """
 function substitute_all(x::Subtype, rules::Dict; include_derivatives=true)
-    unwrap_rules = Dict(unwrap(k) => unwrap(v) for (k, v) in rules)
-    result = deep_substitute(x, unwrap_rules)
-    if include_derivatives
-        result = Symbolics.substitute_in_deriv(result, rules)
-    end
-    return result
+    isempty(rules) && return x
+    unwrap_rules = _unwrap_rules_dict(rules)
+    return _substitute_all_prepared(x, rules, unwrap_rules, include_derivatives)
 end
 
 const Collections = Union{Dict,Pair,Vector,OrderedDict}
+function substitute_all(
+    v::AbstractArray{<:Subtype}, rules::Collections; include_derivatives=true
+)
+    rules_dict = rules isa Dict ? rules : Dict(rules)
+    isempty(rules_dict) && return copy(v)
+    unwrap_rules = _unwrap_rules_dict(rules_dict)
+    return [
+        _substitute_all_prepared(x, rules_dict, unwrap_rules, include_derivatives) for
+        x in v
+    ]
+end
 substitute_all(v::AbstractArray, rules) = [substitute_all(x, rules) for x in v]
-substitute_all(x::Subtype, rules::Collections) = substitute_all(x, Dict(rules))
-function substitute_all(x::Complex{Num}, rules::Collections)
-    return substitute_all(x.re, rules) + im * substitute_all(x.im, rules)
+function substitute_all(x::Subtype, rules::Collections; include_derivatives=true)
+    return substitute_all(x, Dict(rules); include_derivatives)
+end
+function substitute_all(x::Complex{Num}, rules::Collections; include_derivatives=true)
+    rules_dict = rules isa Dict ? rules : Dict(rules)
+    isempty(rules_dict) && return x
+    unwrap_rules = _unwrap_rules_dict(rules_dict)
+    return _substitute_all_prepared(x.re, rules_dict, unwrap_rules, include_derivatives) +
+           im *
+           _substitute_all_prepared(x.im, rules_dict, unwrap_rules, include_derivatives)
 end
 
 get_independent(x::Num, t::Num) = Num(get_independent(unwrap(x), t))
@@ -227,7 +460,7 @@ projection expands it exactly.
 function is_harmonic_factor(term::SymbolicNode, t::Num)
     base, exponent = base_exponent(term)
     is_trig_call(base) || return false
-    (isconst(exponent) && with_const(is_expanded_power, exponent)) || return false
+    (isconst(exponent) && _is_expanded_power(unwrap_const(exponent))) || return false
     return isone(max_power(Num(first(arguments(base))), t))
 end
 
@@ -286,7 +519,7 @@ returned here.
 """
 function nonpolynomial_terms(x, vars)
     unwrapped = vars isa AbstractVector ? unwrap.(vars) : [unwrap(vars)]
-    return unique(collect_nonpolynomial!(BasicSymbolic[], unwrap(x), unwrapped))
+    return unique(collect_nonpolynomial!(SymbolicNode[], unwrap(x), unwrapped))
 end
 function nonpolynomial_terms(eq::Equation, vars)
     return unique(
@@ -303,11 +536,48 @@ Return true if `x` is a polynomial in `vars` and their derivatives, i.e. if it h
 is_polynomial(x, vars) = isempty(nonpolynomial_terms(x, vars))
 
 "Return true if `x` is one of `vars` or contains one of them as a subexpression."
-contains_variable(x, vars) = any(v -> isequal(x, v), vars)
-function contains_variable(x::BasicSymbolic, vars)
-    any(v -> isequal(x, v), vars) && return true
-    SymbolicUtils.iscall(x) || return false
-    return any(arg -> contains_variable(arg, vars), arguments(x))
+@inline _in_vars(x::SymbolicNode, vars::Set{SymbolicNode})::Bool = x in vars
+@inline _in_vars(x::SymbolicNode, vars::Dict{SymbolicNode,Int})::Bool = haskey(vars, x)
+@inline function _in_vars(x, vars::AbstractSet)::Bool
+    for v in vars
+        isequal(x, v) && return true
+    end
+    return false
+end
+@inline _in_vars(x, vars::AbstractDict)::Bool = haskey(vars, x)
+@inline function _in_vars(x, vars)::Bool
+    for v in vars
+        isequal(x, v) && return true
+    end
+    return false
+end
+contains_variable(x, vars)::Bool = _in_vars(x, vars)
+function contains_variable(x::SymbolicNode, vars)::Bool
+    _in_vars(x, vars) && return true
+    return @match x begin
+        BSImpl.Const(;) || BSImpl.Sym(;) => false
+        BSImpl.AddMul(; dict) => begin
+            for k in keys(dict)
+                contains_variable(k, vars) && return true
+            end
+            false
+        end
+        BSImpl.Div(; num, den) =>
+            contains_variable(num, vars) || contains_variable(den, vars)
+        BSImpl.Term(; args) => begin
+            for a in args
+                contains_variable(a, vars) && return true
+            end
+            false
+        end
+        _ => begin
+            iscall(x) || return false
+            for a in arguments(x)
+                contains_variable(a, vars) && return true
+            end
+            false
+        end
+    end
 end
 
 "Walk `x` and push each subexpression which is not polynomial in `vars` onto `terms`."

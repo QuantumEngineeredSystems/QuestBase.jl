@@ -33,11 +33,22 @@ macro eqsym(expr)
     )
 end
 
-is_identity(A::Matrix{Num}) = (@eqsym A == Matrix{Num}(LinearAlgebra.I, size(A)...))
-hasnan(x::Matrix{Num}) = any(my_isnan, unwrap.(x))
+function is_identity(A::Matrix{Num})
+    nr, nc = size(A)
+    nr == nc || return false
+    @inbounds for j in 1:nc, i in 1:nr
+        expected = i == j ? 1 : 0
+        isequal(A[i, j], expected) || return false
+    end
+    return true
+end
+hasnan(x::Matrix{Num}) = any(el -> my_isnan(unwrap(el)), x)
 my_isnan(x) = isnan(x)
 function my_isnan(x::BasicSymbolic)
     SymbolicUtils.isconst(x) || return false
-    v = Symbolics.value(x)
-    return v isa Number && isnan(v)
+    v = unwrap_const(x)
+    return (v isa Float64 && isnan(v)) ||
+           (v isa Float32 && isnan(v)) ||
+           (v isa BigFloat && isnan(v)) ||
+           (v isa ComplexF64 && isnan(v))
 end
