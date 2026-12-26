@@ -33,21 +33,6 @@ function distribute(a::Vector{ExpandedTerm}, b::Vector{ExpandedTerm})
     return products
 end
 
-"Return true if the constant `value` is an integer power that expansion distributes."
-is_distributed_power(value::Integer) = value > 1
-is_distributed_power(value::Number) = false
-
-"Return true if the constant `value` is a negative integer, a power that is a denominator."
-is_inverse_power(value::Integer) = value < 0
-is_inverse_power(value::Number) = false
-
-"The integer power `value` as a count of repeated factors."
-repetitions(value::Integer) = Int(abs(value))
-repetitions(value::Number) = throw(ArgumentError("$value is not an integer power."))
-
-"The number `value` as a symbolic constant."
-constant_node(value::Number) = Const{NUM_VARTYPE}(value)
-
 """
     expanded_terms(x)
 
@@ -133,20 +118,17 @@ function power_terms(base::SymbolicNode, @nospecialize(exponent))
     return powers
 end
 
-function _is_plain_expanded_factor(x::SymbolicNode)::Bool
-    return @match x begin
-        BSImpl.Sym(;) => true
-        BSImpl.Term(; f) => f !== (^)
-        _ => false
-    end
-end
-
 function _expanded_const_rational(x::SymbolicNode)::Tuple{Bool,Rational{Int}}
     v = unwrap_const(x)
     v isa Int && return (true, Rational{Int}(v))
     v isa Rational{Int} && return (true, v)
     v isa Bool && return (true, Rational{Int}(v))
     return (false, 0//1)
+end
+
+@inline function _as_rational_int(@nospecialize(v))::Rational{Int}
+    v isa Int && return Rational{Int}(v)
+    return v::Rational{Int}
 end
 
 function _plain_factors_monomial(factors::Vector{SymbolicNode}, n_plain::Int)::SymbolicNode
@@ -180,9 +162,12 @@ end
 "The sum of `terms` as an expression, with like terms combined."
 function expanded_expression(terms::Vector{ExpandedTerm})
     isempty(terms) && return SYMBOLIC_ZERO
+    nt = length(terms)
     constant = 0//1
-    ac = SymbolicUtils.ACDict{NUM_VARTYPE}()
-    sizehint!(ac, length(terms))
+    kh = Vector{UInt}(undef, nt)
+    ks = Vector{SymbolicNode}(undef, nt)
+    vs = Vector{Number}(undef, nt)
+    n = 0
     try
         @inbounds for term in terms
             isequal(term.denominator, SYMBOLIC_ONE) ||
@@ -194,7 +179,7 @@ function expanded_expression(terms::Vector{ExpandedTerm})
                     ok, r = _expanded_const_rational(f)
                     ok || return _expanded_expression_fallback(terms)
                     coeff *= r
-                elseif _is_plain_expanded_factor(f)
+                elseif _is_plain_atom(f)
                     n_plain += 1
                 else
                     return _expanded_expression_fallback(terms)
@@ -205,23 +190,82 @@ function expanded_expression(terms::Vector{ExpandedTerm})
                 constant += coeff
             else
                 mon = _plain_factors_monomial(term.factors, n_plain)
-                prev = get(ac, mon, nothing)
-                if prev === nothing
-                    ac[mon] = isone(denominator(coeff)) ? numerator(coeff) : coeff
-                else
-                    prev_r = if prev isa Int
-                        Rational{Int}(prev)
-                    elseif prev isa Rational{Int}
-                        prev
-                    else
-                        return _expanded_expression_fallback(terms)
+                n += 1
+                ks[n] = mon
+                kh[n] = hash(mon)::UInt
+                vs[n] = number_value(coeff)
+            end
+        end
+        n == 0 && return _constant_node(number_value(constant))
+        if n < nt
+            resize!(kh, n)
+            resize!(ks, n)
+            resize!(vs, n)
+        end
+        if n > 1
+            _sort_vecdict_arrays!(kh, ks, vs)
+            has_hash_tie = false
+            @inbounds for i in 2:n
+                if kh[i] == kh[i - 1]
+                    has_hash_tie = true
+                    break
+                end
+            end
+            if has_hash_tie
+                out = 0
+                i = 1
+                @inbounds while i <= n
+                    h = kh[i]
+                    j = i + 1
+                    while j <= n && kh[j] == h
+                        j += 1
                     end
-                    updated = prev_r + coeff
-                    if iszero(updated)
-                        delete!(ac, mon)
+                    if j - i == 1
+                        out += 1
+                        if out != i
+                            kh[out] = h
+                            ks[out] = ks[i]
+                            vs[out] = vs[i]
+                        end
                     else
-                        ac[mon] = isone(denominator(updated)) ? numerator(updated) : updated
+                        run_start = out + 1
+                        for ii in i:(j - 1)
+                            ki = ks[ii]
+                            vi = _as_rational_int(vs[ii])
+                            merged = false
+                            for jj in run_start:out
+                                if isequal(ks[jj], ki)
+                                    vs[jj] = number_value(_as_rational_int(vs[jj]) + vi)
+                                    merged = true
+                                    break
+                                end
+                            end
+                            if !merged
+                                out += 1
+                                kh[out] = h
+                                ks[out] = ki
+                                vs[out] = vs[ii]
+                            end
+                        end
                     end
+                    i = j
+                end
+                kept = 0
+                @inbounds for idx in 1:out
+                    if !_iszero_val(vs[idx])
+                        kept += 1
+                        if kept != idx
+                            kh[kept] = kh[idx]
+                            ks[kept] = ks[idx]
+                            vs[kept] = vs[idx]
+                        end
+                    end
+                end
+                kept == 0 && return _constant_node(number_value(constant))
+                if kept != n
+                    resize!(kh, kept)
+                    resize!(ks, kept)
+                    resize!(vs, kept)
                 end
             end
         end
@@ -229,6 +273,7 @@ function expanded_expression(terms::Vector{ExpandedTerm})
         e isa OverflowError || rethrow()
         return _expanded_expression_fallback(terms)
     end
-    c_val = isone(denominator(constant)) ? numerator(constant) : constant
-    return SymbolicUtils.Add{NUM_VARTYPE}(c_val, ac; type=Real)
+    return SymbolicUtils.Add{NUM_VARTYPE}(
+        number_value(constant), SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+    )
 end

@@ -32,27 +32,51 @@ end
 
 function collapse_pythagorean(x::SymbolicNode)
     return @match x begin
-        BSImpl.AddMul(; dict, variant) => begin
-            any_changed = false
-            for k in keys(dict)
-                if collapse_pythagorean(k) !== k
-                    any_changed = true
-                    break
+        BSImpl.AddMul(; coeff, dict, variant) => begin
+            mapped = nothing
+            seen = 0
+            for (k, v) in dict
+                new_k = collapse_pythagorean(k)
+                if new_k !== k && mapped === nothing
+                    mapped = Vector{SymbolicNode}()
+                    sizehint!(mapped, length(dict) + 1)
+                    if variant === AddMulVariant.ADD
+                        _iszero_val(coeff) || push!(mapped, _constant_node(coeff))
+                    else
+                        _isone_val(coeff) || push!(mapped, _constant_node(coeff))
+                    end
+                    idx = 0
+                    for (pk, pv) in dict
+                        idx == seen && break
+                        idx += 1
+                        push!(
+                            mapped,
+                            if variant === AddMulVariant.ADD
+                                _isone_val(pv) ? pk : _constant_node(pv) * pk
+                            else
+                                _isone_val(pv) ? pk : pk^_constant_node(pv)
+                            end,
+                        )
+                    end
                 end
+                if mapped !== nothing
+                    push!(
+                        mapped,
+                        if variant === AddMulVariant.ADD
+                            _isone_val(v) ? new_k : _constant_node(v) * new_k
+                        else
+                            _isone_val(v) ? new_k : new_k^_constant_node(v)
+                        end,
+                    )
+                end
+                seen += 1
             end
-            rebuilt = if !any_changed
+            rebuilt = if mapped === nothing
                 x
+            elseif variant === AddMulVariant.ADD
+                add_worker(NUM_VARTYPE, mapped)
             else
-                args = arguments(x)
-                mapped = Vector{SymbolicNode}(undef, length(args))
-                @inbounds for i in eachindex(args)
-                    mapped[i] = collapse_pythagorean(args[i])
-                end
-                if variant === AddMulVariant.ADD
-                    add_worker(NUM_VARTYPE, mapped)
-                else
-                    mul_worker(NUM_VARTYPE, mapped)
-                end
+                mul_worker(NUM_VARTYPE, mapped)
             end
             variant === AddMulVariant.ADD ? collapse_pythagorean_sum(rebuilt) : rebuilt
         end

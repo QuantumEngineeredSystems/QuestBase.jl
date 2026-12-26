@@ -25,9 +25,10 @@ function drop_powers(expr::SymbolicNode, vars::AbstractVector, deg::Int)
     iszero(deg) && return SYMBOLIC_ZERO
     raw_vars = Set{SymbolicNode}(unwrap(var) for var in vars)
     degree_bound(expr, raw_vars) < deg && return expr
-    min_degree_bound(expr, raw_vars) >= deg && return SYMBOLIC_ZERO
+    mdb = min_degree_bound(expr, raw_vars)
+    mdb >= deg && return SYMBOLIC_ZERO
     dropped = Ref(false)
-    kept = _expanded_terms_below(expr, raw_vars, deg, dropped)
+    kept = _expanded_terms_below_checked(expr, raw_vars, deg, dropped, mdb)
     dropped[] || return expr
     return expanded_expression(kept)
 end
@@ -74,18 +75,22 @@ function _power_terms_below(
     isempty(terms) && return terms
     if length(terms) == 1
         term, d1 = only(terms)
-        isequal(term.denominator, SYMBOLIC_ONE) || begin
-            t = ExpandedTerm(base^_constant_node(exponent))
-            return Tuple{ExpandedTerm,Int}[(t, 0)]
-        end
         dn = d1 * n
         if dn >= deg
             dropped[] = true
             return Tuple{ExpandedTerm,Int}[]
         end
+        isequal(term.denominator, SYMBOLIC_ONE) || return Tuple{ExpandedTerm,Int}[(
+            ExpandedTerm(base^_constant_node(exponent)), dn
+        )]
         return Tuple{ExpandedTerm,Int}[(
             ExpandedTerm(repeat(term.factors, n), SYMBOLIC_ONE), dn
         )]
+    end
+    min_d = minimum(last, terms)
+    if min_d * n >= deg
+        dropped[] = true
+        return Tuple{ExpandedTerm,Int}[]
     end
     powers = terms
     for _ in 2:n
@@ -98,7 +103,6 @@ end
 function _expanded_monotone_below(
     x::SymbolicNode, vars::Set{SymbolicNode}, deg::Int, dropped::Base.RefValue{Bool}
 )::Vector{Tuple{ExpandedTerm,Int}}
-    min_degree_bound(x, vars) >= deg && (dropped[]=true; return Tuple{ExpandedTerm,Int}[])
     return @match x begin
         BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
             terms = Tuple{ExpandedTerm,Int}[]
@@ -167,10 +171,21 @@ function _expanded_terms_below(
     expr::SymbolicNode, vars::Set{SymbolicNode}, deg::Int, dropped::Base.RefValue{Bool}
 )::Vector{ExpandedTerm}
     degree_bound(expr, vars) < deg && return expanded_terms(expr)
-    if min_degree_bound(expr, vars) >= deg
+    mdb = min_degree_bound(expr, vars)
+    if mdb >= deg
         dropped[] = true
         return ExpandedTerm[]
     end
+    return _expanded_terms_below_checked(expr, vars, deg, dropped, mdb)
+end
+
+function _expanded_terms_below_checked(
+    expr::SymbolicNode,
+    vars::Set{SymbolicNode},
+    deg::Int,
+    dropped::Base.RefValue{Bool},
+    mdb::Rational{Int},
+)::Vector{ExpandedTerm}
     @match expr begin
         BSImpl.AddMul(; coeff, dict, variant) && if variant === AddMulVariant.ADD
         end => begin
@@ -184,7 +199,7 @@ function _expanded_terms_below(
         end
         _ => nothing
     end
-    if min_degree_bound(expr, vars) >= 0
+    if mdb >= 0
         pairs = _expanded_monotone_below(expr, vars, deg, dropped)
         return ExpandedTerm[t for (t, _) in pairs]
     end
@@ -321,10 +336,6 @@ function power_degree_bound(
     _is_expanded_power(exponent) || return 0//1
     return to_rational_int(exponent) * degree_bound(base, vars)
 end
-
-"Return true if expansion distributes the power `value` over the terms of its base."
-is_expanded_power(value::Integer) = value > 0
-is_expanded_power(value::Number) = false
 
 function drop_powers(expr::Num, vars::AbstractVector, deg::Int)
     return Num(drop_powers(unwrap(expr), vars, deg))

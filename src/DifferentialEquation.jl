@@ -163,27 +163,7 @@ natural_variable(a::Complex{Num}) = Num(only(arguments(unwrap(a.re))))
 "`expr` with cosines and sines of negative arguments, such as `sin(-ωt)`, made even and odd."
 function _trig_parity(x::SymbolicNode)
     return @match x begin
-        BSImpl.AddMul(; variant) => begin
-            args = arguments(x)
-            changed = false
-            mapped = Vector{SymbolicNode}(undef, length(args))
-            @inbounds for i in eachindex(args)
-                a = _trig_parity(args[i])
-                mapped[i] = a
-                changed |= (a !== args[i])
-            end
-            !changed && return x
-            if variant === AddMulVariant.ADD
-                add_worker(NUM_VARTYPE, mapped)
-            else
-                mul_worker(NUM_VARTYPE, mapped)
-            end
-        end
-        BSImpl.Div(; num, den) => begin
-            n2 = _trig_parity(num)
-            d2 = _trig_parity(den)
-            (n2 === num && d2 === den) ? x : n2 / d2
-        end
+        BSImpl.AddMul(;) || BSImpl.Div(;) => apply_termwise(_trig_parity, x)
         BSImpl.Term(; f, args) => begin
             changed = false
             mapped = Vector{SymbolicNode}(undef, length(args))

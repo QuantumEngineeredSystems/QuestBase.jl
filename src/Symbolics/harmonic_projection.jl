@@ -157,20 +157,12 @@ function non_polynomial(factor::SymbolicNode)
     return throw(ArgumentError("Cannot project the non-polynomial trig factor $factor."))
 end
 
-"The exponent `power` of `factor`, which must be a positive integer."
-function positive_power(power::Integer, factor::SymbolicNode)
-    return power > 0 ? Int(power) : non_polynomial(factor)
-end
-positive_power(power::Number, factor::SymbolicNode) = non_polynomial(factor)
-
 "The exponent of a trig factor `f(ν t + φ)^p`, which must be a positive integer."
 function trig_power(factor::SymbolicNode)
     exponent = last(base_exponent(factor))
     isconst(exponent) || non_polynomial(factor)
     v = unwrap_const(exponent)
-    v isa Int && v > 0 && return v
-    v isa BigInt && v > 0 && return Int(v)
-    v isa Bool && v && return 1
+    _is_expanded_power(v) && return _repetitions(v)
     return non_polynomial(factor)
 end
 
@@ -536,10 +528,6 @@ function phase_index!(
     return index, true
 end
 
-function phase_index!(table::PhaseTable{R}, phase::Vector{R}) where {R}
-    return phase_index!(table, phase, Vector{R}(undef, length(phase)))
-end
-
 function convolve(
     a::Spectrum{R}, b::Spectrum{R}, scratch::Vector{R}=Vector{R}(undef, a.key_length)
 ) where {R}
@@ -660,7 +648,8 @@ function product_spectrum(
             problem.key_length, zeros(R, problem.key_length), Complex{R}[one(Complex{R})]
         )
     end
-    haskey(spectra, signature) && return spectra[signature]
+    cached = get(spectra, signature, nothing)
+    cached !== nothing && return cached
     factor, power = last(signature)
     prefix = signature[1:(end - 1)]
     power > 1 && push!(prefix, factor => power - 1)
@@ -679,8 +668,9 @@ function signature_contributions(
     signature::Vector{Pair{Int,Int}},
     phases::PhaseTable{R},
     spectra::SpectrumCache{R},
+    scratch::Vector{R}=Vector{R}(undef, problem.key_length),
 ) where {R}
-    spectrum = product_spectrum(problem, signature, spectra)
+    spectrum = product_spectrum(problem, signature, spectra, scratch)
     return [project_spectrum(spectrum, target, phases) for target in problem.targets]
 end
 
@@ -715,11 +705,11 @@ function push_term!(
         get!(TermWeights{R}, others, addend.denominator)
     end
     key = (addend.rest, trig)
-    idx = OrderedCollections.ht_keyindex(weights, key, true)
+    idx = OrderedCollections.ht_keyindex2(weights, key)
     if idx > 0
         @inbounds weights.vals[idx] += weight
     else
-        weights[key] = weight
+        OrderedCollections._setindex!(weights, weight, key, -idx)
     end
     return groups
 end
@@ -853,10 +843,6 @@ function weighted_sum(weights::TermWeights{R}) where {R}
         number_value(constant), SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
     )
 end
-
-"The number `value` in the narrowest type that holds it, as SymbolicUtils stores constants."
-number_value(value::Real) = value
-number_value(value::Rational) = isone(denominator(value)) ? numerator(value) : value
 
 """
 The monomial `Π rest * trig` with unit coefficient. Plain atoms go straight into the power
@@ -1006,9 +992,12 @@ function project(problem::ProjectionProblem{R}) where {R}
     phases = PhaseTable{R}(problem.phase_atoms)
     cache = Dict{Vector{Pair{Int,Int}},Vector{Vector{PhaseContribution{R}}}}()
     spectra = SpectrumCache{R}()
+    scratch = Vector{R}(undef, problem.key_length)
     for (addend, c) in zip(problem.addends, problem.coefficients)
         projected = get!(cache, addend.signature) do
-            return signature_contributions(problem, addend.signature, phases, spectra)
+            return signature_contributions(
+                problem, addend.signature, phases, spectra, scratch
+            )
         end
         for (target_terms, contributions) in zip(terms, projected), q in contributions
             push_term!(target_terms, c * q.cosine, addend, phases.cosines[q.phase])
@@ -1088,8 +1077,9 @@ function signature_series(
     nf::Int,
     freq_buf::Vector{R},
     phase_buf::Vector{R},
+    scratch::Vector{R}=Vector{R}(undef, problem.key_length),
 ) where {R}
-    spectrum = product_spectrum(problem, signature, spectra)
+    spectrum = product_spectrum(problem, signature, spectra, scratch)
     n = spectrum.key_length
     keys = spectrum.keys
     weights = spectrum.weights
@@ -1174,10 +1164,11 @@ function series!(
     cache = Dict{Vector{Pair{Int,Int}},Vector{SeriesContribution{R}}}()
     freq_buf = Vector{R}(undef, nf)
     phase_buf = Vector{R}(undef, length(phases.atoms))
+    scratch = Vector{R}(undef, problem.key_length)
     for (addend, c) in zip(problem.addends, problem.coefficients)
         contributions = get!(cache, addend.signature) do
             return signature_series(
-                problem, addend.signature, phases, spectra, nf, freq_buf, phase_buf
+                problem, addend.signature, phases, spectra, nf, freq_buf, phase_buf, scratch
             )
         end
         for q in contributions
@@ -1242,8 +1233,10 @@ function fourier_series(
     components = FourierComponent[]
     ordered = vcat(filter(iszero, keys_sorted), filter(!iszero, keys_sorted))
     for ν in ordered
-        cosine = haskey(cosines, ν) ? Num(grouped_sum(cosines[ν])) : Num(SYMBOLIC_ZERO)
-        sine = haskey(sines, ν) ? Num(grouped_sum(sines[ν])) : Num(SYMBOLIC_ZERO)
+        cg = get(cosines, ν, nothing)
+        sg = get(sines, ν, nothing)
+        cosine = cg === nothing ? Num(SYMBOLIC_ZERO) : Num(grouped_sum(cg))
+        sine = sg === nothing ? Num(SYMBOLIC_ZERO) : Num(grouped_sum(sg))
         isequal(cosine, 0) && isequal(sine, 0) && continue
         push!(
             components,

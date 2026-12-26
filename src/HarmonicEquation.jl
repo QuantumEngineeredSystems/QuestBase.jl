@@ -316,10 +316,9 @@ function rearrange!(eom::HarmonicEquation, new_rhs::Vector{Num})
         # the equations are linear in `new_rhs`, `A ẋ + r = 0`, and solve to `ẋ = -A⁻¹ r`. A force
         # turns `r` into `r - F f`, so that the probe `F` turns into `-A⁻¹ F`
         still = Dict{Num,Num}(x => Num(0) for x in new_rhs)
-        homogeneous = Num[
-            eq.lhs - eq.rhs - Num(substitute_all(unwrap(eq.lhs - eq.rhs), still)) for
-            eq in eom.equations
-        ]
+        diffs = SymbolicNode[unwrap(eq.lhs - eq.rhs) for eq in eom.equations]
+        zeroed = substitute_all(diffs, still)
+        homogeneous = Num[Num(d) - Num(z) for (d, z) in zip(diffs, zeroed)]
         columns = map(axes(eom.probe, 2)) do j
             forced = Equation[
                 h - F ~ 0 for (h, F) in zip(homogeneous, view(eom.probe, :, j))

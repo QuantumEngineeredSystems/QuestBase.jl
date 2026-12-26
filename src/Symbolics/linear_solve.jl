@@ -104,18 +104,6 @@ const SYMBOLIC_NEG_ONE = Const{NUM_VARTYPE}(-1)
     return A, b
 end
 
-function _contains_target_var(x::SymbolicNode, var_index::Dict{SymbolicNode,Int})::Bool
-    haskey(var_index, x) && return true
-    return @match x begin
-        BSImpl.Const(;) || BSImpl.Sym(;) => false
-        BSImpl.AddMul(; dict) => any(k -> _contains_target_var(k, var_index), keys(dict))
-        BSImpl.Div(; num, den) =>
-            _contains_target_var(num, var_index) || _contains_target_var(den, var_index)
-        BSImpl.Term(; args) => any(a -> _contains_target_var(a, var_index), args)
-        _ => iscall(x) && any(a -> _contains_target_var(a, var_index), arguments(x))
-    end
-end
-
 @inline function _mul_nodes(a::SymbolicNode, b::SymbolicNode)::SymbolicNode
     isequal(a, SYMBOLIC_ONE) && return b
     isequal(b, SYMBOLIC_ONE) && return a
@@ -215,7 +203,7 @@ function _extract_linear!(
             var_base = SYMBOLIC_ZERO
             var_exp_is_one = false
             for (base, exponent) in dict
-                _contains_target_var(base, var_index) || continue
+                contains_variable(base, var_index) || continue
                 has_var && return false
                 has_var = true
                 var_base = base
@@ -268,8 +256,8 @@ function _extract_linear!(
             )
         end
         BSImpl.Div(; num, den) => begin
-            _contains_target_var(den, var_index) && return false
-            if !_contains_target_var(num, var_index)
+            contains_variable(den, var_index) && return false
+            if !contains_variable(num, var_index)
                 _push_row_term!(
                     row_single,
                     row_multi,
@@ -284,7 +272,7 @@ function _extract_linear!(
             )
         end
         BSImpl.Term(;) => begin
-            _contains_target_var(node, var_index) && return false
+            contains_variable(node, var_index) && return false
             _push_row_term!(
                 row_single,
                 row_multi,
@@ -496,27 +484,13 @@ struct RingAtoms
 end
 RingAtoms() = RingAtoms(Dict{SymbolicNode,Int}(), SymbolicNode[])
 
-"Is the constant `value` an exact rational the coefficient field holds?"
-is_ring_coefficient(value::Union{Integer,Rational}) = true
-is_ring_coefficient(value::Number) = false
-
 "Is the node `exponent` a non-negative integer constant the polynomial ring can raise to?"
 function is_ring_exponent(exponent::SymbolicNode)
-    isconst(exponent) || return false
-    v = unwrap_const(exponent)
-    return (v isa Int && v >= 0) || (v isa BigInt && v >= 0) || (v isa Bool)
+    return isconst(exponent) && _is_nonneg_int(unwrap_const(exponent))
 end
 
 "Is `x` a constant the ring represents, rather than an atom?"
-function is_ring_constant(x::SymbolicNode)
-    isconst(x) || return false
-    v = unwrap_const(x)
-    return v isa Int ||
-           v isa Rational{Int} ||
-           v isa BigInt ||
-           v isa Rational{BigInt} ||
-           v isa Bool
-end
+is_ring_constant(x::SymbolicNode) = isconst(x) && _is_ring_coeff_val(unwrap_const(x))
 
 @inline function _record_atom!(atoms::RingAtoms, x::SymbolicNode)
     get!(atoms.index, x) do
@@ -696,14 +670,6 @@ end
     return 0
 end
 
-@inline function _hash_monomial(e::Vector{UInt16}, off::Int, m::Int)
-    h = 0xcbf29ce484222325
-    @inbounds for k in 1:m
-        h = xor(h, UInt64(e[off + k])) * 0x00000100000001b3
-    end
-    return h
-end
-
 @inline function _eq_monomial(
     e1::Vector{UInt16}, off1::Int, e2::Vector{UInt16}, off2::Int, m::Int
 )
@@ -719,7 +685,7 @@ function poly_neg(p::SparsePoly{C}) where {C<:Integer}
     @inbounds for i in eachindex(cs, p.coeffs)
         cs[i] = _ineg(p.coeffs[i])
     end
-    return SparsePoly{C}(p.nvars, copy(p.exps), copy(p.degs), cs)
+    return SparsePoly{C}(p.nvars, p.exps, p.degs, cs)
 end
 
 function poly_scale(p::SparsePoly{C}, s::C) where {C<:Integer}
@@ -730,7 +696,7 @@ function poly_scale(p::SparsePoly{C}, s::C) where {C<:Integer}
     @inbounds for i in eachindex(cs, p.coeffs)
         cs[i] = _imul(p.coeffs[i], s)
     end
-    return SparsePoly{C}(p.nvars, copy(p.exps), copy(p.degs), cs)
+    return SparsePoly{C}(p.nvars, p.exps, p.degs, cs)
 end
 
 function poly_div_scalar(p::SparsePoly{C}, s::C) where {C<:Integer}
@@ -740,7 +706,7 @@ function poly_div_scalar(p::SparsePoly{C}, s::C) where {C<:Integer}
     @inbounds for i in eachindex(cs, p.coeffs)
         cs[i] = div(p.coeffs[i], s)
     end
-    return SparsePoly{C}(p.nvars, copy(p.exps), copy(p.degs), cs)
+    return SparsePoly{C}(p.nvars, p.exps, p.degs, cs)
 end
 
 function poly_content(p::SparsePoly{C}) where {C<:Integer}
@@ -1014,16 +980,18 @@ function poly_mul(
     return SparsePoly{C}(m, out_exps, out_degs, out_coeffs)
 end
 
-function poly_pow(p::SparsePoly{C}, k::Int) where {C<:Integer}
+function poly_pow(
+    p::SparsePoly{C}, k::Int, ws::PolyWorkspace{C}=PolyWorkspace{C}(p.nvars)
+) where {C<:Integer}
     k == 0 && return poly_const(C, p.nvars, one(C))
     k == 1 && return p
     res = poly_const(C, p.nvars, one(C))
     base = p
     e = k
     while e > 0
-        isodd(e) && (res = poly_mul(res, base))
+        isodd(e) && (res = poly_mul(res, base, ws))
         e >>= 1
-        e > 0 && (base = poly_mul(base, base))
+        e > 0 && (base = poly_mul(base, base, ws))
     end
     return res
 end
@@ -1201,59 +1169,36 @@ function poly_divexact(
         e_q,
         d_q,
     )
-    use_a_as_src = true
+    src_exps, src_degs, src_coeffs = buf_exps_a, buf_degs_a, buf_coeffs_a
+    dst_exps, dst_degs, dst_coeffs = buf_exps_b, buf_degs_b, buf_coeffs_b
 
     @inbounds while rem_len > 0
-        if use_a_as_src
-            c_q = div(buf_coeffs_a[1], c_den)
-            d_q = buf_degs_a[1] - d_den
-            for k in 1:m
-                ek = buf_exps_a[k] - den.exps[k]
-                e_q[k] = ek
-                push!(q_exps, ek)
-            end
-            push!(q_degs, d_q)
-            push!(q_coeffs, c_q)
-            rem_len = _sub_scaled_shifted_into!(
-                buf_exps_b,
-                buf_degs_b,
-                buf_coeffs_b,
-                tmp,
-                buf_exps_a,
-                buf_degs_a,
-                buf_coeffs_a,
-                rem_len,
-                den,
-                c_q,
-                e_q,
-                d_q,
-            )
-        else
-            c_q = div(buf_coeffs_b[1], c_den)
-            d_q = buf_degs_b[1] - d_den
-            for k in 1:m
-                ek = buf_exps_b[k] - den.exps[k]
-                e_q[k] = ek
-                push!(q_exps, ek)
-            end
-            push!(q_degs, d_q)
-            push!(q_coeffs, c_q)
-            rem_len = _sub_scaled_shifted_into!(
-                buf_exps_a,
-                buf_degs_a,
-                buf_coeffs_a,
-                tmp,
-                buf_exps_b,
-                buf_degs_b,
-                buf_coeffs_b,
-                rem_len,
-                den,
-                c_q,
-                e_q,
-                d_q,
-            )
+        c_q = div(src_coeffs[1], c_den)
+        d_q = src_degs[1] - d_den
+        for k in 1:m
+            ek = src_exps[k] - den.exps[k]
+            e_q[k] = ek
+            push!(q_exps, ek)
         end
-        use_a_as_src = !use_a_as_src
+        push!(q_degs, d_q)
+        push!(q_coeffs, c_q)
+        rem_len = _sub_scaled_shifted_into!(
+            dst_exps,
+            dst_degs,
+            dst_coeffs,
+            tmp,
+            src_exps,
+            src_degs,
+            src_coeffs,
+            rem_len,
+            den,
+            c_q,
+            e_q,
+            d_q,
+        )
+        src_exps, dst_exps = dst_exps, src_exps
+        src_degs, dst_degs = dst_degs, src_degs
+        src_coeffs, dst_coeffs = dst_coeffs, src_coeffs
     end
     return SparsePoly{C}(m, q_exps, q_degs, q_coeffs)
 end
@@ -1380,7 +1325,7 @@ function to_ring_frac(
                 elseif _is_nonneg_int(v)
                     pa, da = to_ring_frac(C, atoms, k, ws)
                     e = _repetitions(v)
-                    (poly_pow(pa, e), _ipow(da, e))
+                    (poly_pow(pa, e, ws), _ipow(da, e))
                 else
                     (poly_var(C, m, atoms.index[k ^ _constant_node(v)]), one(C))
                 end
@@ -1397,23 +1342,18 @@ function to_ring_frac(
         end => begin
             pa, da = to_ring_frac(C, atoms, args[1], ws)
             k = ring_exponent(args[2])
-            (poly_pow(pa, k), _ipow(da, k))
+            (poly_pow(pa, k, ws), _ipow(da, k))
         end
         _ => (poly_var(C, m, atoms.index[x]), one(C))
     end
 end
-function to_ring_frac(::Type{C}, atoms::RingAtoms, x::Num) where {C<:Integer}
-    return to_ring_frac(C, atoms, unwrap(x))
-end
-
-"The integer `value` as a symbolic constant in the narrowest machine type that holds it."
-function symbolic_integer(value::Int128)
-    typemin(Int) <= value <= typemax(Int) && return Const{NUM_VARTYPE}(Int(value))
-    return Const{NUM_VARTYPE}(BigInt(value))
-end
-function symbolic_integer(value::BigInt)
-    typemin(Int) <= value <= typemax(Int) && return Const{NUM_VARTYPE}(Int(value))
-    return Const{NUM_VARTYPE}(value)
+function to_ring_frac(
+    ::Type{C},
+    atoms::RingAtoms,
+    x::Num,
+    ws::PolyWorkspace{C}=PolyWorkspace{C}(length(atoms.atoms)),
+) where {C<:Integer}
+    return to_ring_frac(C, atoms, unwrap(x), ws)
 end
 
 @inline function _narrow_int(value::Int128)
@@ -1425,13 +1365,8 @@ end
     return value
 end
 
-function _is_plain_atom(x::SymbolicNode)::Bool
-    return @match x begin
-        BSImpl.Sym(;) => true
-        BSImpl.Term(; f) => f !== (^)
-        _ => false
-    end
-end
+"The integer `value` as a symbolic constant in the narrowest machine type that holds it."
+symbolic_integer(value::Union{Int128,BigInt}) = _constant_node(_narrow_int(value))
 
 function _atom_hash_order(atom_vec::Vector{SymbolicNode})
     m = length(atom_vec)
@@ -1462,6 +1397,7 @@ function _build_plain_monomial(
     atom_vec::Vector{SymbolicNode},
     atom_hashes::Vector{UInt},
     atom_order::Vector{Int},
+    coeff::Number=1,
 )::SymbolicNode
     nnz = 0
     k1 = 0
@@ -1476,7 +1412,7 @@ function _build_plain_monomial(
             end
         end
     end
-    if nnz == 1
+    if nnz == 1 && coeff === 1
         @inbounds a = atom_vec[k1]
         return e1 == 1 ? a : a^Int(e1)
     end
@@ -1495,7 +1431,7 @@ function _build_plain_monomial(
         end
     end
     return SymbolicUtils.Mul{NUM_VARTYPE}(
-        1, SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+        coeff, SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
     )
 end
 
@@ -1543,34 +1479,10 @@ function _from_ring_plain(
         @inbounds if iszero(polynomial.degs[1])
             return Num(symbolic_integer(c))
         end
-        if isone(c)
-            return Num(
-                _build_plain_monomial(
-                    polynomial.exps, 0, m, atom_vec, atom_hashes, atom_order
-                ),
-            )
-        end
-        nnz = 0
-        @inbounds for k in 1:m
-            polynomial.exps[k] != 0 && (nnz += 1)
-        end
-        kh = Vector{UInt}(undef, nnz)
-        ks = Vector{SymbolicNode}(undef, nnz)
-        vs = Vector{Number}(undef, nnz)
-        pos = 0
-        @inbounds for idx in 1:m
-            k = atom_order[idx]
-            e = polynomial.exps[k]
-            if e != 0
-                pos += 1
-                kh[pos] = atom_hashes[k]
-                ks[pos] = atom_vec[k]
-                vs[pos] = Int(e)
-            end
-        end
+        coeff = isone(c) ? 1 : _narrow_int(c)
         return Num(
-            SymbolicUtils.Mul{NUM_VARTYPE}(
-                _narrow_int(c), SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs); type=Real
+            _build_plain_monomial(
+                polynomial.exps, 0, m, atom_vec, atom_hashes, atom_order, coeff
             ),
         )
     end
@@ -1594,52 +1506,6 @@ function _from_ring_plain(
     _sort_vecdict_arrays!(kh, ks, vs)
     ad = SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs)
     return Num(SymbolicUtils.Add{NUM_VARTYPE}(const_coeff, ad; type=Real))
-end
-
-"""
-Rebuild a symbolic expression from a polynomial of the solution ring.
-
-When every atom is a plain symbol or non-power call, builds `SymbolicUtils.Mul` and
-`SymbolicUtils.Add` directly through `ACDict` without going through `mul_worker`/`add_worker`.
-Otherwise falls back to `mul_worker`/`add_worker` so constants, divisions, and powers fold.
-"""
-function from_ring(
-    polynomial::SparsePoly{C},
-    atoms::RingAtoms,
-    plain_atoms::Bool=all(_is_plain_atom, atoms.atoms),
-)::Num where {C<:Integer}
-    length(polynomial) == 0 && return Num(SYMBOLIC_ZERO)
-    plain_atoms || return _from_ring_fallback(polynomial, atoms)
-    atom_hashes, atom_order = _atom_hash_order(atoms.atoms)
-    return _from_ring_plain(polynomial, atoms, atom_hashes, atom_order)
-end
-
-function _readout_entry(
-    numerator::SparsePoly{C},
-    denominator::SparsePoly{C},
-    atoms::RingAtoms,
-    plain_atoms::Bool=all(_is_plain_atom, atoms.atoms),
-) where {C<:Integer}
-    iszero(numerator) && return Num(SYMBOLIC_ZERO)
-    g = gcd(poly_content(numerator), poly_content(denominator))
-    if !isone(g)
-        numerator = poly_div_scalar(numerator, g)
-        denominator = poly_div_scalar(denominator, g)
-    end
-    if leading_coefficient(denominator) < 0
-        numerator = poly_neg(numerator)
-        denominator = poly_neg(denominator)
-    end
-    if !plain_atoms
-        is_poly_one(denominator) && return _from_ring_fallback(numerator, atoms)
-        return _from_ring_fallback(numerator, atoms) /
-               _from_ring_fallback(denominator, atoms)
-    end
-    atom_hashes, atom_order = _atom_hash_order(atoms.atoms)
-    is_poly_one(denominator) &&
-        return _from_ring_plain(numerator, atoms, atom_hashes, atom_order)
-    return _from_ring_plain(numerator, atoms, atom_hashes, atom_order) /
-           _from_ring_plain(denominator, atoms, atom_hashes, atom_order)
 end
 
 function _readout_block!(
@@ -1757,8 +1623,7 @@ function bareiss_solve_typed(
     if n == 1
         den = augmented[1, 1]
         iszero(den) && throw(LinearAlgebra.SingularException(1))
-        solution[1] = _readout_entry(augmented[1, 2], den, atoms)
-        return solution
+        return _readout_block!(solution, SparsePoly{C}[augmented[1, 2]], den, atoms)
     elseif n == 2
         a11, a12, b1 = augmented[1, 1], augmented[1, 2], augmented[1, 3]
         a21, a22, b2 = augmented[2, 1], augmented[2, 2], augmented[2, 3]

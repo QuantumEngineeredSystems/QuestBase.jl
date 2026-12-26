@@ -188,6 +188,19 @@ end
            v isa Bool
 end
 
+"Return true if `x` is a plain symbol or non-power function call that can be placed directly into a `SymbolicUtils.Mul` power dictionary."
+function _is_plain_atom(x::SymbolicNode)::Bool
+    return @match x begin
+        BSImpl.Sym(;) => true
+        BSImpl.Term(; f) => f !== (^)
+        _ => false
+    end
+end
+
+"The number `value` in the narrowest type that holds it, as SymbolicUtils stores constants."
+number_value(value::Real) = value
+number_value(value::Rational) = isone(denominator(value)) ? numerator(value) : value
+
 "In-place sort of parallel `(keyhashes, keys, vals)` arrays by ascending `keyhashes`."
 function _sort_vecdict_arrays!(
     kh::Vector{UInt},
@@ -383,8 +396,11 @@ function substitute_all(x::Subtype, rules::Collections; include_derivatives=true
 end
 function substitute_all(x::Complex{Num}, rules::Collections; include_derivatives=true)
     rules_dict = rules isa Dict ? rules : Dict(rules)
-    return substitute_all(x.re, rules_dict; include_derivatives) +
-           im * substitute_all(x.im, rules_dict; include_derivatives)
+    isempty(rules_dict) && return x
+    unwrap_rules = _unwrap_rules_dict(rules_dict)
+    return _substitute_all_prepared(x.re, rules_dict, unwrap_rules, include_derivatives) +
+           im *
+           _substitute_all_prepared(x.im, rules_dict, unwrap_rules, include_derivatives)
 end
 
 get_independent(x::Num, t::Num) = Num(get_independent(unwrap(x), t))
@@ -444,7 +460,7 @@ projection expands it exactly.
 function is_harmonic_factor(term::SymbolicNode, t::Num)
     base, exponent = base_exponent(term)
     is_trig_call(base) || return false
-    (isconst(exponent) && with_const(is_expanded_power, exponent)) || return false
+    (isconst(exponent) && _is_expanded_power(unwrap_const(exponent))) || return false
     return isone(max_power(Num(first(arguments(base))), t))
 end
 
@@ -521,12 +537,19 @@ is_polynomial(x, vars) = isempty(nonpolynomial_terms(x, vars))
 
 "Return true if `x` is one of `vars` or contains one of them as a subexpression."
 @inline _in_vars(x, vars::AbstractSet) = x in vars
+@inline _in_vars(x, vars::AbstractDict) = haskey(vars, x)
 @inline _in_vars(x, vars) = any(v -> isequal(x, v), vars)
 contains_variable(x, vars) = _in_vars(x, vars)
-function contains_variable(x::BasicSymbolic, vars)
+function contains_variable(x::BasicSymbolic, vars)::Bool
     _in_vars(x, vars) && return true
-    SymbolicUtils.iscall(x) || return false
-    return any(arg -> contains_variable(arg, vars), arguments(x))
+    return @match x begin
+        BSImpl.Const(;) || BSImpl.Sym(;) => false
+        BSImpl.AddMul(; dict) => any(k -> contains_variable(k, vars), keys(dict))
+        BSImpl.Div(; num, den) =>
+            contains_variable(num, vars) || contains_variable(den, vars)
+        BSImpl.Term(; args) => any(a -> contains_variable(a, vars), args)
+        _ => iscall(x) && any(a -> contains_variable(a, vars), arguments(x))
+    end
 end
 
 "Walk `x` and push each subexpression which is not polynomial in `vars` onto `terms`."
