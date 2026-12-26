@@ -163,7 +163,7 @@ end
     v isa Int && return abs(v)
     v isa BigInt && return Int(abs(v))
     v isa Bool && return Int(v)
-    return throw(ArgumentError("$v is not an integer power."))
+    return throw(ArgumentError("Expected an integer power."))
 end
 
 @inline _constant_node(@nospecialize(v))::SymbolicNode = Const{NUM_VARTYPE}(v)
@@ -536,19 +536,47 @@ Return true if `x` is a polynomial in `vars` and their derivatives, i.e. if it h
 is_polynomial(x, vars) = isempty(nonpolynomial_terms(x, vars))
 
 "Return true if `x` is one of `vars` or contains one of them as a subexpression."
-@inline _in_vars(x, vars::AbstractSet) = x in vars
-@inline _in_vars(x, vars::AbstractDict) = haskey(vars, x)
-@inline _in_vars(x, vars) = any(v -> isequal(x, v), vars)
-contains_variable(x, vars) = _in_vars(x, vars)
-function contains_variable(x::BasicSymbolic, vars)::Bool
+@inline _in_vars(x::SymbolicNode, vars::Set{SymbolicNode})::Bool = x in vars
+@inline _in_vars(x::SymbolicNode, vars::Dict{SymbolicNode,Int})::Bool = haskey(vars, x)
+@inline function _in_vars(x, vars::AbstractSet)::Bool
+    for v in vars
+        isequal(x, v) && return true
+    end
+    return false
+end
+@inline _in_vars(x, vars::AbstractDict)::Bool = haskey(vars, x)
+@inline function _in_vars(x, vars)::Bool
+    for v in vars
+        isequal(x, v) && return true
+    end
+    return false
+end
+contains_variable(x, vars)::Bool = _in_vars(x, vars)
+function contains_variable(x::SymbolicNode, vars)::Bool
     _in_vars(x, vars) && return true
     return @match x begin
         BSImpl.Const(;) || BSImpl.Sym(;) => false
-        BSImpl.AddMul(; dict) => any(k -> contains_variable(k, vars), keys(dict))
+        BSImpl.AddMul(; dict) => begin
+            for k in keys(dict)
+                contains_variable(k, vars) && return true
+            end
+            false
+        end
         BSImpl.Div(; num, den) =>
             contains_variable(num, vars) || contains_variable(den, vars)
-        BSImpl.Term(; args) => any(a -> contains_variable(a, vars), args)
-        _ => iscall(x) && any(a -> contains_variable(a, vars), arguments(x))
+        BSImpl.Term(; args) => begin
+            for a in args
+                contains_variable(a, vars) && return true
+            end
+            false
+        end
+        _ => begin
+            iscall(x) || return false
+            for a in arguments(x)
+                contains_variable(a, vars) && return true
+            end
+            false
+        end
     end
 end
 

@@ -1215,7 +1215,7 @@ end
     v isa BigInt && return (C(v), one(C))
     v isa Rational{BigInt} && return (C(numerator(v)), C(denominator(v)))
     v isa Bool && return (C(v), one(C))
-    return throw(ArgumentError("$v is not an exact rational constant."))
+    return throw(ArgumentError("Expected an exact rational constant."))
 end
 
 function _exact_num_den(::Type{C}, x::SymbolicNode)::Tuple{C,C} where {C<:Integer}
