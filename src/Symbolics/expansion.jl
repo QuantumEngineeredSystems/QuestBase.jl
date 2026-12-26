@@ -136,6 +136,43 @@ function power_terms(base::SymbolicNode, @nospecialize(exponent))
     return powers
 end
 
+function _is_plain_expanded_factor(x::SymbolicNode)::Bool
+    return @match x begin
+        BSImpl.Sym(;) => true
+        BSImpl.Term(; f) => f !== (^)
+        _ => false
+    end
+end
+
+function _expanded_const_rational(x::SymbolicNode)::Tuple{Bool,Rational{Int}}
+    v = unwrap_const(x)
+    v isa Int && return (true, Rational{Int}(v))
+    v isa Rational{Int} && return (true, v)
+    v isa Bool && return (true, Rational{Int}(v))
+    return (false, 0//1)
+end
+
+function _plain_factors_monomial(factors::Vector{SymbolicNode}, n_plain::Int)::SymbolicNode
+    n_plain == 0 && return SYMBOLIC_ONE
+    if n_plain == 1
+        @inbounds for f in factors
+            isconst(f) || return f
+        end
+    end
+    powers = SymbolicUtils.ACDict{NUM_VARTYPE}()
+    sizehint!(powers, n_plain)
+    @inbounds for f in factors
+        isconst(f) && continue
+        prev = get(powers, f, nothing)
+        powers[f] = prev === nothing ? 1 : (prev::Int + 1)
+    end
+    return SymbolicUtils.Mul{NUM_VARTYPE}(1, powers; type=Real)
+end
+
+@noinline function _expanded_expression_fallback(terms::Vector{ExpandedTerm})
+    return polynomial(SymbolicNode[term_expression(term) for term in terms])
+end
+
 "The term as an expression."
 function term_expression(term::ExpandedTerm)
     numerator = monomial(term.factors)
@@ -145,5 +182,56 @@ end
 
 "The sum of `terms` as an expression, with like terms combined."
 function expanded_expression(terms::Vector{ExpandedTerm})
-    return polynomial(SymbolicNode[term_expression(term) for term in terms])
+    isempty(terms) && return SYMBOLIC_ZERO
+    constant = 0//1
+    ac = SymbolicUtils.ACDict{NUM_VARTYPE}()
+    sizehint!(ac, length(terms))
+    try
+        @inbounds for term in terms
+            isequal(term.denominator, SYMBOLIC_ONE) ||
+                return _expanded_expression_fallback(terms)
+            coeff = 1//1
+            n_plain = 0
+            for f in term.factors
+                if isconst(f)
+                    ok, r = _expanded_const_rational(f)
+                    ok || return _expanded_expression_fallback(terms)
+                    coeff *= r
+                elseif _is_plain_expanded_factor(f)
+                    n_plain += 1
+                else
+                    return _expanded_expression_fallback(terms)
+                end
+            end
+            iszero(coeff) && continue
+            if n_plain == 0
+                constant += coeff
+            else
+                mon = _plain_factors_monomial(term.factors, n_plain)
+                prev = get(ac, mon, nothing)
+                if prev === nothing
+                    ac[mon] = isone(denominator(coeff)) ? numerator(coeff) : coeff
+                else
+                    prev_r = if prev isa Int
+                        Rational{Int}(prev)
+                    elseif prev isa Rational{Int}
+                        prev
+                    else
+                        return _expanded_expression_fallback(terms)
+                    end
+                    updated = prev_r + coeff
+                    if iszero(updated)
+                        delete!(ac, mon)
+                    else
+                        ac[mon] = isone(denominator(updated)) ? numerator(updated) : updated
+                    end
+                end
+            end
+        end
+    catch e
+        e isa OverflowError || rethrow()
+        return _expanded_expression_fallback(terms)
+    end
+    c_val = isone(denominator(constant)) ? numerator(constant) : constant
+    return SymbolicUtils.Add{NUM_VARTYPE}(c_val, ac; type=Real)
 end

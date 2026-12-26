@@ -338,7 +338,14 @@ function add_harmonic!(diff_eom::DifferentialEquation, var::Num, ω)
     haskey(diff_eom.harmonics, var) ||
         throw(ArgumentError("$var is not a natural variable of the system: \
             $(join(natural_variables(diff_eom), ", "))."))
-    push!.(Ref(diff_eom.harmonics[var]), ω)
+    harmonics = diff_eom.harmonics[var]
+    if ω isa Union{Num,Number,BasicSymbolic}
+        push!(harmonics, ω)
+    else
+        for h in ω
+            push!(harmonics, h)
+        end
+    end
     return nothing
 end
 
@@ -369,13 +376,40 @@ function derivative_orders(diff_eom::DifferentialEquation)
     return derivative_orders(collect(values(diff_eom.equations)), get_variables(diff_eom))
 end
 
+function _scan_derivatives!(orders::OrderedDict{Num,Int}, node::SymbolicNode)
+    @match node begin
+        BSImpl.Const(;) || BSImpl.Sym(;) => return nothing
+        BSImpl.AddMul(; dict) => for k in keys(dict)
+            _scan_derivatives!(orders, k)
+        end
+        BSImpl.Div(; num, den) => begin
+            _scan_derivatives!(orders, num)
+            _scan_derivatives!(orders, den)
+        end
+        BSImpl.Term(; f, args) => if f isa Differential
+            x = Num(only(args))
+            prev = get(orders, x, -1)
+            prev >= 0 && (orders[x] = max(prev, f.order))
+        else
+            for a in args
+                _scan_derivatives!(orders, a)
+            end
+        end
+        _ => if iscall(node)
+            for a in arguments(node)
+                _scan_derivatives!(orders, a)
+            end
+        end
+    end
+    return nothing
+end
+
 "The order of the highest derivative of each of `vars` in the equations `eqs`."
 function derivative_orders(eqs::Vector{Equation}, vars::Vector{Num})
     orders = OrderedDict{Num,Int}(x => 0 for x in vars)
-    for eq in eqs, node in Symbolics.get_variables(eq.lhs - eq.rhs)
-        is_derivative(node) || continue
-        x = Num(only(arguments(node)))
-        haskey(orders, x) && (orders[x] = max(orders[x], count_derivatives(node)))
+    for eq in eqs
+        _scan_derivatives!(orders, unwrap(eq.lhs))
+        _scan_derivatives!(orders, unwrap(eq.rhs))
     end
     return orders
 end

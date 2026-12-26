@@ -434,8 +434,8 @@ function PhaseTable{R}(atoms::Vector{SymbolicNode}) where {R}
 end
 
 "The first nonzero symbolic coefficient of `phase` in the canonical order of its atoms."
-function leading_coefficient(table::PhaseTable{R}, phase::Vector{R}) where {R}
-    for i in table.order
+function leading_coefficient(table::PhaseTable{R}, phase::AbstractVector{R}) where {R}
+    @inbounds for i in table.order
         iszero(phase[i]) || return phase[i]
     end
     return zero(R)
@@ -462,18 +462,50 @@ Number `phase` after fixing its sign so that its first nonzero symbolic coeffici
 positive. Return the number and whether the sign was flipped, which negates `sin(φ)` and
 leaves `cos(φ)`.
 """
-function phase_index!(table::PhaseTable{R}, phase::Vector{R}) where {R}
+function phase_index!(
+    table::PhaseTable{R}, phase::AbstractVector{R}, scratch::Vector{R}
+) where {R}
     flipped = leading_coefficient(table, phase) < 0
-    canonical = flipped ? -phase : phase
-    index = get(table.index, canonical, 0)
-    iszero(index) && (index = add_phase!(table, canonical))
-    return index, flipped
+    if !flipped
+        index = get(table.index, phase, 0)
+        iszero(index) && (index = add_phase!(table, Vector{R}(phase)))
+        return index, false
+    end
+    @inbounds for i in eachindex(phase, scratch)
+        scratch[i] = -phase[i]
+    end
+    index = get(table.index, scratch, 0)
+    iszero(index) && (index = add_phase!(table, copy(scratch)))
+    return index, true
+end
+
+function phase_index!(table::PhaseTable{R}, phase::Vector{R}) where {R}
+    return phase_index!(table, phase, Vector{R}(undef, length(phase)))
+end
+
+function _accumulate_scratch!(
+    spectrum::Spectrum{R}, key::Vector{R}, w::Complex{R}
+) where {R}
+    @inbounds for i in eachindex(spectrum)
+        if first(spectrum[i]) == key
+            spectrum[i] = first(spectrum[i]) => last(spectrum[i]) + w
+            return spectrum
+        end
+    end
+    push!(spectrum, copy(key) => w)
+    return spectrum
 end
 
 function convolve(a::Spectrum{R}, b::Spectrum{R}) where {R}
+    (isempty(a) || isempty(b)) && return Spectrum{R}()
+    n = length(first(first(a)))
+    scratch = Vector{R}(undef, n)
     product = sizehint!(Spectrum{R}(), length(a) * length(b))
-    for (ka, wa) in a, (kb, wb) in b
-        accumulate!(product, ka + kb, wa * wb)
+    @inbounds for (ka, wa) in a, (kb, wb) in b
+        for k in 1:n
+            scratch[k] = ka[k] + kb[k]
+        end
+        _accumulate_scratch!(product, scratch, wa * wb)
     end
     return filter!(!iszero ∘ last, product)
 end
@@ -500,6 +532,7 @@ function project_spectrum(
     spectrum::Spectrum{R}, target::DenseTarget{R}, phases::PhaseTable{R}
 ) where {R}
     nf = length(target.frequency)
+    phase_buf = Vector{R}(undef, length(phases.atoms))
     totals = Dict{Int,Tuple{R,R}}()
     for (key, w) in spectrum
         plus, minus = frequency_match(key, target.frequency)
@@ -512,7 +545,7 @@ function project_spectrum(
         else
             plus ? (-b, -a) : (b, a)
         end
-        index, flipped = phase_index!(phases, key[(nf + 1):end])
+        index, flipped = phase_index!(phases, @view(key[(nf + 1):end]), phase_buf)
         α₀, β₀ = get(totals, index, (zero(R), zero(R)))
         totals[index] = (α₀ + α, β₀ + (flipped ? -β : β))
     end
@@ -599,27 +632,43 @@ function grouped_sum(groups::DenominatorGroups{R}) where {R}
     return polynomial(fractions)
 end
 
+@inline function _value_as(::Type{R}, @nospecialize(v))::R where {R}
+    v isa R && return v
+    v isa Int && return R(v)
+    v isa BigInt && return R(v)
+    return throw(ArgumentError("Unexpected weight value of type $(typeof(v))."))
+end
+
 """
 The sum `Σ weight * Π rest * trig` as one expression, built from its coefficient dictionary
 with `SymbolicUtils.Add` rather than by adding a node per term. Keys that name the same
 monomial, such as a phase factor kept in `rest` or in `trig`, have their weights summed.
 """
 function weighted_sum(weights::TermWeights{R}) where {R}
-    monomials = Dict{SymbolicNode,R}()
+    constant = zero(R)
+    ac = SymbolicUtils.ACDict{NUM_VARTYPE}()
+    sizehint!(ac, length(weights))
     for ((rest, trig), total) in weights
         weight = total[]
         iszero(weight) && continue
         key = monomial_node(rest, trig)
-        monomials[key] = get(monomials, key, zero(R)) + weight
+        if isequal(key, SYMBOLIC_ONE)
+            constant += weight
+        else
+            prev = get(ac, key, nothing)
+            if prev === nothing
+                ac[key] = number_value(weight)
+            else
+                updated = _value_as(R, prev) + weight
+                if iszero(updated)
+                    delete!(ac, key)
+                else
+                    ac[key] = number_value(updated)
+                end
+            end
+        end
     end
-    constant = get(monomials, SYMBOLIC_ONE, zero(R))
-    coefficients = Dict{SymbolicNode,Number}()
-    for (key, weight) in monomials
-        iszero(weight) ||
-            isequal(key, SYMBOLIC_ONE) ||
-            (coefficients[key] = number_value(weight))
-    end
-    return SymbolicUtils.Add{NUM_VARTYPE}(number_value(constant), coefficients; type=Real)
+    return SymbolicUtils.Add{NUM_VARTYPE}(number_value(constant), ac; type=Real)
 end
 
 "The number `value` in the narrowest type that holds it, as SymbolicUtils stores constants."
@@ -632,16 +681,35 @@ dictionary of `SymbolicUtils.Mul`; a factor that is itself a power, such as `x^(
 to merge its exponent with any other power of the same base, which `mul_worker` does.
 """
 function monomial_node(rest::Vector{SymbolicNode}, trig::SymbolicNode)
-    factors = isequal(trig, SYMBOLIC_ONE) ? rest : SymbolicNode[rest; trig]
-    isempty(factors) && return SYMBOLIC_ONE
-    length(factors) == 1 && return only(factors)
-    any(factor -> !isequal(last(base_exponent(factor)), SYMBOLIC_ONE), factors) &&
-        return mul_worker(NUM_VARTYPE, copy(factors))
-    counts = Dict{SymbolicNode,Int}()
-    for factor in factors
-        counts[factor] = get(counts, factor, 0) + 1
+    has_trig = !isequal(trig, SYMBOLIC_ONE)
+    n = length(rest) + (has_trig ? 1 : 0)
+    n == 0 && return SYMBOLIC_ONE
+    if n == 1
+        return has_trig ? trig : @inbounds(rest[1])
     end
-    powers = Dict{SymbolicNode,Number}(factor => count for (factor, count) in counts)
+    needs_worker = has_trig && !isequal(last(base_exponent(trig)), SYMBOLIC_ONE)
+    if !needs_worker
+        @inbounds for factor in rest
+            if !isequal(last(base_exponent(factor)), SYMBOLIC_ONE)
+                needs_worker = true
+                break
+            end
+        end
+    end
+    if needs_worker
+        factors = has_trig ? SymbolicNode[rest; trig] : copy(rest)
+        return mul_worker(NUM_VARTYPE, factors)
+    end
+    powers = SymbolicUtils.ACDict{NUM_VARTYPE}()
+    sizehint!(powers, n)
+    @inbounds for factor in rest
+        prev = get(powers, factor, nothing)
+        powers[factor] = prev === nothing ? 1 : (prev::Int + 1)
+    end
+    if has_trig
+        prev = get(powers, trig, nothing)
+        powers[trig] = prev === nothing ? 1 : (prev::Int + 1)
+    end
     return SymbolicUtils.Mul{NUM_VARTYPE}(1, powers; type=Real)
 end
 
@@ -713,6 +781,78 @@ function leading_entry(ν::AbstractVector{R}) where {R}
     return zero(R)
 end
 
+"Pre-folded harmonic contributions of one trig signature for `series!`."
+struct SeriesContribution{R}
+    frequency::Vector{R}
+    is_zero_freq::Bool
+    phase::Int
+    cos_cos::R
+    cos_sin::R
+    sin_cos::R
+    sin_sin::R
+end
+
+function signature_series(
+    problem::ProjectionProblem{R},
+    signature::Vector{Pair{Int,Int}},
+    phases::PhaseTable{R},
+    spectra::SpectrumCache{R},
+    nf::Int,
+    freq_buf::Vector{R},
+    phase_buf::Vector{R},
+) where {R}
+    spectrum = product_spectrum(problem, signature, spectra)
+    slot_map = Dict{Tuple{Vector{R},Int},Int}()
+    freqs = Vector{R}[]
+    phase_ids = Int[]
+    acc = NTuple{4,R}[]
+    z = zero(R)
+    @inbounds for (key, w) in spectrum
+        ν_view = @view key[1:nf]
+        folded = leading_entry(ν_view) < 0
+        if folded
+            for i in 1:nf
+                freq_buf[i] = -ν_view[i]
+            end
+        else
+            for i in 1:nf
+                freq_buf[i] = ν_view[i]
+            end
+        end
+        index, flipped = phase_index!(phases, @view(key[(nf + 1):end]), phase_buf)
+        a, b = real(w), imag(w)
+        s = flipped ? -one(R) : one(R)
+        is_zero_f = iszero(freq_buf)
+        sign = folded ? one(R) : -one(R)
+        cc = a
+        cs = index == 1 ? z : -b * s
+        sc = is_zero_f ? z : sign * b
+        ss = (is_zero_f || index == 1) ? z : sign * a * s
+        slot = get(slot_map, (freq_buf, index), 0)
+        if slot == 0
+            ν_copy = copy(freq_buf)
+            push!(freqs, ν_copy)
+            push!(phase_ids, index)
+            push!(acc, (cc, cs, sc, ss))
+            slot_map[(ν_copy, index)] = length(acc)
+        else
+            prev = acc[slot]
+            acc[slot] = (prev[1] + cc, prev[2] + cs, prev[3] + sc, prev[4] + ss)
+        end
+    end
+    contributions = SeriesContribution{R}[]
+    sizehint!(contributions, length(acc))
+    @inbounds for i in eachindex(acc)
+        cc, cs, sc, ss = acc[i]
+        (iszero(cc) && iszero(cs) && iszero(sc) && iszero(ss)) && continue
+        ν = freqs[i]
+        push!(
+            contributions, SeriesContribution{R}(ν, iszero(ν), phase_ids[i], cc, cs, sc, ss)
+        )
+    end
+    return contributions
+end
+
 """
 Accumulate every harmonic of `problem` into `cosines` and `sines`, keyed by the canonical
 frequency vector.
@@ -731,23 +871,30 @@ function series!(
 ) where {R}
     phases = PhaseTable{R}(problem.phase_atoms)
     spectra = SpectrumCache{R}()
+    cache = Dict{Vector{Pair{Int,Int}},Vector{SeriesContribution{R}}}()
+    freq_buf = Vector{R}(undef, nf)
+    phase_buf = Vector{R}(undef, length(phases.atoms))
     for (addend, c) in zip(problem.addends, problem.coefficients)
-        spectrum = product_spectrum(problem, addend.signature, spectra)
-        for (key, w) in spectrum
-            ν = key[1:nf]
-            folded = leading_entry(ν) < 0
-            folded && (ν = -ν)
-            index, flipped = phase_index!(phases, key[(nf + 1):end])
-            a, b = real(w), imag(w)
-            s = flipped ? -one(R) : one(R)
-            cosine = get!(DenominatorGroups{R}, cosines, ν)
-            push_term!(cosine, c * a, addend, phases.cosines[index])
-            index == 1 || push_term!(cosine, -c * b * s, addend, phases.sines[index])
-            iszero(ν) && continue
-            sign = folded ? one(R) : -one(R)
-            sine = get!(DenominatorGroups{R}, sines, ν)
-            push_term!(sine, sign * c * b, addend, phases.cosines[index])
-            index == 1 || push_term!(sine, sign * c * a * s, addend, phases.sines[index])
+        contributions = get!(cache, addend.signature) do
+            return signature_series(
+                problem, addend.signature, phases, spectra, nf, freq_buf, phase_buf
+            )
+        end
+        for q in contributions
+            if !iszero(q.cos_cos) || !iszero(q.cos_sin)
+                cosine = get!(DenominatorGroups{R}, cosines, q.frequency)
+                iszero(q.cos_cos) ||
+                    push_term!(cosine, c * q.cos_cos, addend, phases.cosines[q.phase])
+                iszero(q.cos_sin) ||
+                    push_term!(cosine, c * q.cos_sin, addend, phases.sines[q.phase])
+            end
+            if !q.is_zero_freq && (!iszero(q.sin_cos) || !iszero(q.sin_sin))
+                sine = get!(DenominatorGroups{R}, sines, q.frequency)
+                iszero(q.sin_cos) ||
+                    push_term!(sine, c * q.sin_cos, addend, phases.cosines[q.phase])
+                iszero(q.sin_sin) ||
+                    push_term!(sine, c * q.sin_sin, addend, phases.sines[q.phase])
+            end
         end
     end
     return cosines, sines

@@ -56,14 +56,11 @@ is eliminated on its own: for a harmonic ansatz that is `n` separate `2 × 2` so
 of one `2n × 2n`.
 """
 function fraction_free_linear_solve(equations, variables)
-    coefficients, offsets, islinear = Symbolics.linear_expansion(equations, variables)
-    islinear || throw(ArgumentError("the equation system is not linear in the variables"))
-
+    coefficients, right_hand_side = _extract_linear_system(equations, variables)
     rows, columns = size(coefficients)
-    rows == columns == length(offsets) ||
+    rows == columns == length(right_hand_side) ||
         throw(DimensionMismatch("fraction-free linear solve requires a square system"))
 
-    right_hand_side = -offsets
     solution = Vector{Num}(undef, rows)
     for (block_rows, block_columns) in system_blocks(coefficients)
         solution[block_columns] = bareiss_solve(
@@ -71,6 +68,307 @@ function fraction_free_linear_solve(equations, variables)
         )
     end
     return solution
+end
+
+const SYMBOLIC_NEG_ONE = Const{NUM_VARTYPE}(-1)
+
+@noinline function _fallback_linear_expansion(equations, variables)
+    coefficients, offsets, islinear = Symbolics.linear_expansion(equations, variables)
+    islinear || throw(ArgumentError("the equation system is not linear in the variables"))
+    rows, columns = size(coefficients)
+    A = Matrix{SymbolicNode}(undef, rows, columns)
+    b = Vector{SymbolicNode}(undef, length(offsets))
+    @inbounds for j in 1:columns, i in 1:rows
+        A[i, j] = unwrap(coefficients[i, j])
+    end
+    @inbounds for i in eachindex(offsets)
+        b[i] = unwrap(-offsets[i])
+    end
+    return A, b
+end
+
+function _contains_target_var(x::SymbolicNode, var_index::Dict{SymbolicNode,Int})::Bool
+    haskey(var_index, x) && return true
+    return @match x begin
+        BSImpl.Const(;) || BSImpl.Sym(;) => false
+        BSImpl.AddMul(; dict) => any(k -> _contains_target_var(k, var_index), keys(dict))
+        BSImpl.Div(; num, den) =>
+            _contains_target_var(num, var_index) || _contains_target_var(den, var_index)
+        BSImpl.Term(; args) => any(a -> _contains_target_var(a, var_index), args)
+        _ => iscall(x) && any(a -> _contains_target_var(a, var_index), arguments(x))
+    end
+end
+
+@inline function _mul_nodes(a::SymbolicNode, b::SymbolicNode)::SymbolicNode
+    isequal(a, SYMBOLIC_ONE) && return b
+    isequal(b, SYMBOLIC_ONE) && return a
+    (isequal(a, SYMBOLIC_ZERO) || isequal(b, SYMBOLIC_ZERO)) && return SYMBOLIC_ZERO
+    return a * b
+end
+
+_neg_constant_node(value::Number) = Const{NUM_VARTYPE}(-value)
+
+@inline function _scale_by_number(scale::SymbolicNode, @nospecialize(weight))::SymbolicNode
+    with_number(isone, weight) && return scale
+    with_number(iszero, weight) && return SYMBOLIC_ZERO
+    isequal(scale, SYMBOLIC_ONE) && return with_number(constant_node, weight)
+    isequal(scale, SYMBOLIC_NEG_ONE) && return with_number(_neg_constant_node, weight)
+    return scale * with_number(constant_node, weight)
+end
+
+@inline function _negate_node(x::SymbolicNode)::SymbolicNode
+    isequal(x, SYMBOLIC_ZERO) && return SYMBOLIC_ZERO
+    isequal(x, SYMBOLIC_ONE) && return SYMBOLIC_NEG_ONE
+    isequal(x, SYMBOLIC_NEG_ONE) && return SYMBOLIC_ONE
+    return -x
+end
+
+@inline function _push_row_term!(
+    row_single::Vector{SymbolicNode},
+    row_multi::Vector{Vector{SymbolicNode}},
+    row_counts::Vector{Int},
+    col::Int,
+    term::SymbolicNode,
+)
+    isequal(term, SYMBOLIC_ZERO) && return nothing
+    @inbounds c = row_counts[col]
+    if c == 0
+        @inbounds row_single[col] = term
+        @inbounds row_counts[col] = 1
+    elseif c == 1
+        @inbounds bucket = row_multi[col]
+        empty!(bucket)
+        @inbounds push!(bucket, row_single[col], term)
+        @inbounds row_counts[col] = 2
+    else
+        @inbounds push!(row_multi[col], term)
+        @inbounds row_counts[col] = c + 1
+    end
+    return nothing
+end
+
+function _extract_linear!(
+    row_single::Vector{SymbolicNode},
+    row_multi::Vector{Vector{SymbolicNode}},
+    row_counts::Vector{Int},
+    node::SymbolicNode,
+    scale::SymbolicNode,
+    var_index::Dict{SymbolicNode,Int},
+    rhs_col::Int,
+)::Bool
+    col = get(var_index, node, 0)
+    if col != 0
+        _push_row_term!(row_single, row_multi, row_counts, col, scale)
+        return true
+    end
+    return @match node begin
+        BSImpl.Const(;) || BSImpl.Sym(;) => begin
+            _push_row_term!(
+                row_single,
+                row_multi,
+                row_counts,
+                rhs_col,
+                _mul_nodes(_negate_node(scale), node),
+            )
+            true
+        end
+        BSImpl.AddMul(; coeff, dict, variant) => if variant === AddMulVariant.ADD
+            if !with_number(iszero, coeff)
+                _push_row_term!(
+                    row_single,
+                    row_multi,
+                    row_counts,
+                    rhs_col,
+                    _scale_by_number(_negate_node(scale), coeff),
+                )
+            end
+            for (summand, weight) in dict
+                sub_scale = _scale_by_number(scale, weight)
+                _extract_linear!(
+                    row_single,
+                    row_multi,
+                    row_counts,
+                    summand,
+                    sub_scale,
+                    var_index,
+                    rhs_col,
+                ) || return false
+            end
+            true
+        else
+            has_var = false
+            var_base = SYMBOLIC_ZERO
+            var_exp_is_one = false
+            for (base, exponent) in dict
+                _contains_target_var(base, var_index) || continue
+                has_var && return false
+                has_var = true
+                var_base = base
+                var_exp_is_one = with_number(isone, exponent)
+            end
+            if !has_var
+                _push_row_term!(
+                    row_single,
+                    row_multi,
+                    row_counts,
+                    rhs_col,
+                    _mul_nodes(_negate_node(scale), node),
+                )
+                return true
+            end
+            var_exp_is_one || return false
+            n_other = length(dict) - 1
+            scaled = _scale_by_number(scale, coeff)
+            other_scale = if n_other == 0
+                scaled
+            elseif n_other == 1
+                ofac = SYMBOLIC_ONE
+                for (base, exponent) in dict
+                    base === var_base && continue
+                    ofac = if with_number(isone, exponent)
+                        base
+                    else
+                        base^with_number(constant_node, exponent)
+                    end
+                    break
+                end
+                _mul_nodes(scaled, ofac)
+            else
+                factors = SymbolicNode[]
+                sizehint!(factors, n_other + 1)
+                isequal(scaled, SYMBOLIC_ONE) || push!(factors, scaled)
+                for (base, exponent) in dict
+                    base === var_base && continue
+                    push!(
+                        factors,
+                        if with_number(isone, exponent)
+                            base
+                        else
+                            base^with_number(constant_node, exponent)
+                        end,
+                    )
+                end
+                length(factors) == 1 ? factors[1] : mul_worker(NUM_VARTYPE, factors)
+            end
+            _extract_linear!(
+                row_single,
+                row_multi,
+                row_counts,
+                var_base,
+                other_scale,
+                var_index,
+                rhs_col,
+            )
+        end
+        BSImpl.Div(; num, den) => begin
+            _contains_target_var(den, var_index) && return false
+            if !_contains_target_var(num, var_index)
+                _push_row_term!(
+                    row_single,
+                    row_multi,
+                    row_counts,
+                    rhs_col,
+                    _mul_nodes(_negate_node(scale), node),
+                )
+                return true
+            end
+            _extract_linear!(
+                row_single, row_multi, row_counts, num, scale / den, var_index, rhs_col
+            )
+        end
+        BSImpl.Term(;) => begin
+            _contains_target_var(node, var_index) && return false
+            _push_row_term!(
+                row_single,
+                row_multi,
+                row_counts,
+                rhs_col,
+                _mul_nodes(_negate_node(scale), node),
+            )
+            true
+        end
+        _ => false
+    end
+end
+
+function _extract_linear_system(equations, variables)
+    rows = length(equations)
+    columns = length(variables)
+    var_index = Dict{SymbolicNode,Int}()
+    sizehint!(var_index, columns)
+    for (col, v) in enumerate(variables)
+        u = unwrap(v)
+        u isa SymbolicNode || return _fallback_linear_expansion(equations, variables)
+        var_index[u] = col
+    end
+    length(var_index) == columns || return _fallback_linear_expansion(equations, variables)
+
+    rhs_col = columns + 1
+    A = Matrix{SymbolicNode}(undef, rows, columns)
+    b = Vector{SymbolicNode}(undef, rows)
+    row_single = Vector{SymbolicNode}(undef, rhs_col)
+    row_multi = [SymbolicNode[] for _ in 1:rhs_col]
+    row_counts = zeros(Int, rhs_col)
+
+    @inbounds for row in 1:rows
+        fill!(row_counts, 0)
+        eq = equations[row]
+        ok = if eq isa Equation
+            lhs = unwrap(eq.lhs)
+            rhs = unwrap(eq.rhs)
+            lhs isa SymbolicNode &&
+                rhs isa SymbolicNode &&
+                _extract_linear!(
+                    row_single,
+                    row_multi,
+                    row_counts,
+                    lhs,
+                    SYMBOLIC_ONE,
+                    var_index,
+                    rhs_col,
+                ) &&
+                _extract_linear!(
+                    row_single,
+                    row_multi,
+                    row_counts,
+                    rhs,
+                    SYMBOLIC_NEG_ONE,
+                    var_index,
+                    rhs_col,
+                )
+        else
+            u = unwrap(eq)
+            u isa SymbolicNode && _extract_linear!(
+                row_single,
+                row_multi,
+                row_counts,
+                u,
+                SYMBOLIC_ONE,
+                var_index,
+                rhs_col,
+            )
+        end
+        ok || return _fallback_linear_expansion(equations, variables)
+        for col in 1:columns
+            c = row_counts[col]
+            A[row, col] = if c == 0
+                SYMBOLIC_ZERO
+            elseif c == 1
+                row_single[col]
+            else
+                add_worker(NUM_VARTYPE, copy(row_multi[col]))
+            end
+        end
+        rc = row_counts[rhs_col]
+        b[row] = if rc == 0
+            SYMBOLIC_ZERO
+        elseif rc == 1
+            row_single[rhs_col]
+        else
+            add_worker(NUM_VARTYPE, copy(row_multi[rhs_col]))
+        end
+    end
+    return A, b
 end
 
 """
@@ -585,19 +883,31 @@ function poly_pow(p::SparsePoly{C}, k::Int) where {C<:Integer}
 end
 
 """
-Compute `rem - c_q * x^{e_q} * den` in a single `O(length(rem) + length(den))` merge pass,
-skipping both leading terms (which cancel identically during exact multivariate division).
+Compute `rem - c_q * x^{e_q} * den` in a single `O(rem_len + length(den))` merge pass into
+the preallocated destination buffers `(dst_exps, dst_degs, dst_coeffs)`, skipping both
+leading terms (which cancel identically during exact multivariate division). Returns the
+number of surviving terms written to `dst_*`.
 """
-function _sub_scaled_shifted(
-    rem::SparsePoly{C}, den::SparsePoly{C}, c_q::C, e_q::Vector{UInt16}, d_q::UInt32
+function _sub_scaled_shifted_into!(
+    dst_exps::Vector{UInt16},
+    dst_degs::Vector{UInt32},
+    dst_coeffs::Vector{C},
+    tmp::Vector{UInt16},
+    rem_exps::Vector{UInt16},
+    rem_degs::Vector{UInt32},
+    rem_coeffs::Vector{C},
+    lr::Int,
+    den::SparsePoly{C},
+    c_q::C,
+    e_q::Vector{UInt16},
+    d_q::UInt32,
 ) where {C<:Integer}
-    m = rem.nvars
-    lr, ld = length(rem), length(den)
+    m = den.nvars
+    ld = length(den)
     cap = (lr - 1) + (ld - 1)
-    exps = Vector{UInt16}(undef, m * cap)
-    degs = Vector{UInt32}(undef, cap)
-    coeffs = Vector{C}(undef, cap)
-    tmp = Vector{UInt16}(undef, m)
+    length(dst_exps) < m * cap && resize!(dst_exps, m * cap)
+    length(dst_degs) < cap && resize!(dst_degs, cap)
+    length(dst_coeffs) < cap && resize!(dst_coeffs, cap)
 
     ir, id, out = 2, 2, 0
     have_shifted = false
@@ -613,36 +923,36 @@ function _sub_scaled_shifted(
             have_shifted = true
         end
         offr = (ir - 1) * m
-        cmp = _cmp_monomial(rem.exps, offr, rem.degs[ir], tmp, 0, d_shifted, m)
+        cmp = _cmp_monomial(rem_exps, offr, rem_degs[ir], tmp, 0, d_shifted, m)
         if cmp > 0
             out += 1
             offo = (out - 1) * m
             for k in 1:m
-                exps[offo + k] = rem.exps[offr + k]
+                dst_exps[offo + k] = rem_exps[offr + k]
             end
-            degs[out] = rem.degs[ir]
-            coeffs[out] = rem.coeffs[ir]
+            dst_degs[out] = rem_degs[ir]
+            dst_coeffs[out] = rem_coeffs[ir]
             ir += 1
         elseif cmp < 0
             out += 1
             offo = (out - 1) * m
             for k in 1:m
-                exps[offo + k] = tmp[k]
+                dst_exps[offo + k] = tmp[k]
             end
-            degs[out] = d_shifted
-            coeffs[out] = _ineg(_imul(c_q, den.coeffs[id]))
+            dst_degs[out] = d_shifted
+            dst_coeffs[out] = _ineg(_imul(c_q, den.coeffs[id]))
             id += 1
             have_shifted = false
         else
-            c = _isub(rem.coeffs[ir], _imul(c_q, den.coeffs[id]))
+            c = _isub(rem_coeffs[ir], _imul(c_q, den.coeffs[id]))
             if !iszero(c)
                 out += 1
                 offo = (out - 1) * m
                 for k in 1:m
-                    exps[offo + k] = rem.exps[offr + k]
+                    dst_exps[offo + k] = rem_exps[offr + k]
                 end
-                degs[out] = rem.degs[ir]
-                coeffs[out] = c
+                dst_degs[out] = rem_degs[ir]
+                dst_coeffs[out] = c
             end
             ir += 1
             id += 1
@@ -654,10 +964,10 @@ function _sub_scaled_shifted(
         offr = (ir - 1) * m
         offo = (out - 1) * m
         for k in 1:m
-            exps[offo + k] = rem.exps[offr + k]
+            dst_exps[offo + k] = rem_exps[offr + k]
         end
-        degs[out] = rem.degs[ir]
-        coeffs[out] = rem.coeffs[ir]
+        dst_degs[out] = rem_degs[ir]
+        dst_coeffs[out] = rem_coeffs[ir]
         ir += 1
     end
     @inbounds while id <= ld
@@ -665,16 +975,13 @@ function _sub_scaled_shifted(
         offd = (id - 1) * m
         offo = (out - 1) * m
         for k in 1:m
-            exps[offo + k] = den.exps[offd + k] + e_q[k]
+            dst_exps[offo + k] = den.exps[offd + k] + e_q[k]
         end
-        degs[out] = den.degs[id] + d_q
-        coeffs[out] = _ineg(_imul(c_q, den.coeffs[id]))
+        dst_degs[out] = den.degs[id] + d_q
+        dst_coeffs[out] = _ineg(_imul(c_q, den.coeffs[id]))
         id += 1
     end
-    resize!(exps, m * out)
-    resize!(degs, out)
-    resize!(coeffs, out)
-    return SparsePoly{C}(m, exps, degs, coeffs)
+    return out
 end
 
 "Exact division `num / den` in `Z[x_1, ..., x_m]`, guaranteed exact by Sylvester's identity."
@@ -700,24 +1007,101 @@ function poly_divexact(num::SparsePoly{C}, den::SparsePoly{C}) where {C<:Integer
         return SparsePoly{C}(m, exps, degs, coeffs)
     end
 
-    q_exps = UInt16[]
-    q_degs = UInt32[]
-    q_coeffs = C[]
+    ln = length(num)
+    ld = length(den)
+    q_est = max(4, div(ln, ld) + 2)
+    q_exps = sizehint!(UInt16[], m * q_est)
+    q_degs = sizehint!(UInt32[], q_est)
+    q_coeffs = sizehint!(C[], q_est)
     e_q = Vector{UInt16}(undef, m)
+    tmp = Vector{UInt16}(undef, m)
     c_den = den.coeffs[1]
     d_den = den.degs[1]
-    rem = num
 
-    @inbounds while !iszero(rem)
-        c_q = div(rem.coeffs[1], c_den)
-        d_q = rem.degs[1] - d_den
+    init_cap = (ln - 1) + (ld - 1)
+    buf_exps_a = Vector{UInt16}(undef, m * init_cap)
+    buf_degs_a = Vector{UInt32}(undef, init_cap)
+    buf_coeffs_a = Vector{C}(undef, init_cap)
+    buf_exps_b = UInt16[]
+    buf_degs_b = UInt32[]
+    buf_coeffs_b = C[]
+
+    # First step reads directly from `num` into buffer A.
+    @inbounds begin
+        c_q = div(num.coeffs[1], c_den)
+        d_q = num.degs[1] - d_den
         for k in 1:m
-            e_q[k] = rem.exps[k] - den.exps[k]
+            e_q[k] = num.exps[k] - den.exps[k]
         end
         append!(q_exps, e_q)
         push!(q_degs, d_q)
         push!(q_coeffs, c_q)
-        rem = _sub_scaled_shifted(rem, den, c_q, e_q, d_q)
+    end
+    rem_len = _sub_scaled_shifted_into!(
+        buf_exps_a,
+        buf_degs_a,
+        buf_coeffs_a,
+        tmp,
+        num.exps,
+        num.degs,
+        num.coeffs,
+        ln,
+        den,
+        c_q,
+        e_q,
+        d_q,
+    )
+    use_a_as_src = true
+
+    @inbounds while rem_len > 0
+        if use_a_as_src
+            c_q = div(buf_coeffs_a[1], c_den)
+            d_q = buf_degs_a[1] - d_den
+            for k in 1:m
+                e_q[k] = buf_exps_a[k] - den.exps[k]
+            end
+            append!(q_exps, e_q)
+            push!(q_degs, d_q)
+            push!(q_coeffs, c_q)
+            rem_len = _sub_scaled_shifted_into!(
+                buf_exps_b,
+                buf_degs_b,
+                buf_coeffs_b,
+                tmp,
+                buf_exps_a,
+                buf_degs_a,
+                buf_coeffs_a,
+                rem_len,
+                den,
+                c_q,
+                e_q,
+                d_q,
+            )
+        else
+            c_q = div(buf_coeffs_b[1], c_den)
+            d_q = buf_degs_b[1] - d_den
+            for k in 1:m
+                e_q[k] = buf_exps_b[k] - den.exps[k]
+            end
+            append!(q_exps, e_q)
+            push!(q_degs, d_q)
+            push!(q_coeffs, c_q)
+            rem_len = _sub_scaled_shifted_into!(
+                buf_exps_a,
+                buf_degs_a,
+                buf_coeffs_a,
+                tmp,
+                buf_exps_b,
+                buf_degs_b,
+                buf_coeffs_b,
+                rem_len,
+                den,
+                c_q,
+                e_q,
+                d_q,
+            )
+        end
+        use_a_as_src = !use_a_as_src
     end
     return SparsePoly{C}(m, q_exps, q_degs, q_coeffs)
 end
@@ -816,15 +1200,56 @@ function symbolic_integer(value::BigInt)
     return Const{NUM_VARTYPE}(value)
 end
 
-"""
-Rebuild a symbolic expression from a polynomial of the solution ring.
+@inline function _narrow_int(value::Int128)
+    typemin(Int) <= value <= typemax(Int) && return Int(value)
+    return BigInt(value)
+end
+@inline function _narrow_int(value::BigInt)
+    typemin(Int) <= value <= typemax(Int) && return Int(value)
+    return value
+end
 
-A solved entry carries thousands of monomials, so the sum and the per-monomial product go to
-`add_worker`/`mul_worker` whole rather than through `+=`/`*=`. See [`apply_termwise`](@ref).
-"""
-function from_ring(polynomial::SparsePoly{C}, atoms::RingAtoms) where {C<:Integer}
+function _is_plain_atom(x::SymbolicNode)::Bool
+    return @match x begin
+        BSImpl.Sym(;) => true
+        BSImpl.Term(; f) => f !== (^)
+        _ => false
+    end
+end
+
+function _build_plain_monomial(
+    exps::Vector{UInt16}, off::Int, m::Int, atom_vec::Vector{SymbolicNode}
+)::SymbolicNode
+    nnz = 0
+    k1 = 0
+    e1 = UInt16(0)
+    @inbounds for k in 1:m
+        e = exps[off + k]
+        if e != 0
+            nnz += 1
+            if nnz == 1
+                k1 = k
+                e1 = e
+            end
+        end
+    end
+    if nnz == 1
+        @inbounds a = atom_vec[k1]
+        return e1 == 1 ? a : a^Int(e1)
+    end
+    md = SymbolicUtils.ACDict{NUM_VARTYPE}()
+    sizehint!(md, nnz)
+    @inbounds for k in 1:m
+        e = exps[off + k]
+        if e != 0
+            md[atom_vec[k]] = Int(e)
+        end
+    end
+    return SymbolicUtils.Mul{NUM_VARTYPE}(1, md; type=Real)
+end
+
+function _from_ring_fallback(polynomial::SparsePoly{C}, atoms::RingAtoms) where {C<:Integer}
     nterms = length(polynomial)
-    nterms == 0 && return Num(SYMBOLIC_ZERO)
     m = polynomial.nvars
     addends = Vector{SymbolicNode}(undef, nterms)
     factors = SymbolicNode[]
@@ -852,8 +1277,70 @@ function from_ring(polynomial::SparsePoly{C}, atoms::RingAtoms) where {C<:Intege
     return Num(nterms == 1 ? addends[1] : add_worker(NUM_VARTYPE, addends))
 end
 
+"""
+Rebuild a symbolic expression from a polynomial of the solution ring.
+
+When every atom is a plain symbol or non-power call, builds `SymbolicUtils.Mul` and
+`SymbolicUtils.Add` directly through `ACDict` without going through `mul_worker`/`add_worker`.
+Otherwise falls back to `mul_worker`/`add_worker` so constants, divisions, and powers fold.
+"""
+function from_ring(
+    polynomial::SparsePoly{C},
+    atoms::RingAtoms,
+    plain_atoms::Bool=all(_is_plain_atom, atoms.atoms),
+) where {C<:Integer}
+    nterms = length(polynomial)
+    nterms == 0 && return Num(SYMBOLIC_ZERO)
+    plain_atoms || return _from_ring_fallback(polynomial, atoms)
+
+    m = polynomial.nvars
+    atom_vec = atoms.atoms
+    if nterms == 1
+        @inbounds c = polynomial.coeffs[1]
+        @inbounds if iszero(polynomial.degs[1])
+            return Num(symbolic_integer(c))
+        end
+        if isone(c)
+            return Num(_build_plain_monomial(polynomial.exps, 0, m, atom_vec))
+        end
+        md = SymbolicUtils.ACDict{NUM_VARTYPE}()
+        @inbounds for k in 1:m
+            e = polynomial.exps[k]
+            e != 0 && (md[atom_vec[k]] = Int(e))
+        end
+        return Num(SymbolicUtils.Mul{NUM_VARTYPE}(_narrow_int(c), md; type=Real))
+    end
+
+    # Constant term (degree 0), if present, is always last in descending deglex order.
+    @inbounds has_const = iszero(polynomial.degs[nterms])
+    n_nonconst = has_const ? nterms - 1 : nterms
+    @inbounds const_coeff = has_const ? _narrow_int(polynomial.coeffs[nterms]) : 0
+
+    if n_nonconst <= 16
+        ad = SymbolicUtils.ACDict{NUM_VARTYPE}()
+        sizehint!(ad, n_nonconst)
+        @inbounds for i in 1:n_nonconst
+            mon = _build_plain_monomial(polynomial.exps, (i - 1) * m, m, atom_vec)
+            ad[mon] = _narrow_int(polynomial.coeffs[i])
+        end
+        return Num(SymbolicUtils.Add{NUM_VARTYPE}(const_coeff, ad; type=Real))
+    end
+
+    ks = Vector{SymbolicNode}(undef, n_nonconst)
+    vs = Vector{Number}(undef, n_nonconst)
+    @inbounds for i in 1:n_nonconst
+        ks[i] = _build_plain_monomial(polynomial.exps, (i - 1) * m, m, atom_vec)
+        vs[i] = _narrow_int(polynomial.coeffs[i])
+    end
+    ad = SymbolicUtils.ACDict{NUM_VARTYPE}(ks, vs)
+    return Num(SymbolicUtils.Add{NUM_VARTYPE}(const_coeff, ad; type=Real))
+end
+
 function _readout_entry(
-    numerator::SparsePoly{C}, denominator::SparsePoly{C}, atoms::RingAtoms
+    numerator::SparsePoly{C},
+    denominator::SparsePoly{C},
+    atoms::RingAtoms,
+    plain_atoms::Bool=all(_is_plain_atom, atoms.atoms),
 ) where {C<:Integer}
     iszero(numerator) && return Num(SYMBOLIC_ZERO)
     g = gcd(poly_content(numerator), poly_content(denominator))
@@ -865,8 +1352,56 @@ function _readout_entry(
         numerator = poly_neg(numerator)
         denominator = poly_neg(denominator)
     end
-    is_poly_one(denominator) && return from_ring(numerator, atoms)
-    return from_ring(numerator, atoms) / from_ring(denominator, atoms)
+    is_poly_one(denominator) && return from_ring(numerator, atoms, plain_atoms)
+    return from_ring(numerator, atoms, plain_atoms) /
+           from_ring(denominator, atoms, plain_atoms)
+end
+
+function _readout_block!(
+    solution::Vector{Num},
+    numerators::AbstractVector{SparsePoly{C}},
+    det::SparsePoly{C},
+    atoms::RingAtoms,
+) where {C<:Integer}
+    plain_atoms = all(_is_plain_atom, atoms.atoms)
+    flip_sign = leading_coefficient(det) < 0
+    if flip_sign
+        det = poly_neg(det)
+    end
+    det_c = poly_content(det)
+    det_is_one = is_poly_one(det)
+    has_det_sym = false
+    det_sym = Num(SYMBOLIC_ONE)
+
+    @inbounds for row in eachindex(solution, numerators)
+        num = numerators[row]
+        if iszero(num)
+            solution[row] = Num(SYMBOLIC_ZERO)
+            continue
+        end
+        flip_sign && (num = poly_neg(num))
+        g = isone(det_c) ? one(C) : gcd(poly_content(num), det_c)
+        if isone(g)
+            if det_is_one
+                solution[row] = from_ring(num, atoms, plain_atoms)
+            else
+                if !has_det_sym
+                    det_sym = from_ring(det, atoms, plain_atoms)
+                    has_det_sym = true
+                end
+                solution[row] = from_ring(num, atoms, plain_atoms) / det_sym
+            end
+        else
+            num_r = poly_div_scalar(num, g)
+            den_r = poly_div_scalar(det, g)
+            solution[row] = if is_poly_one(den_r)
+                from_ring(num_r, atoms, plain_atoms)
+            else
+                from_ring(num_r, atoms, plain_atoms) / from_ring(den_r, atoms, plain_atoms)
+            end
+        end
+    end
+    return solution
 end
 
 @noinline function _bareiss_solve_bigint(
@@ -930,38 +1465,33 @@ function bareiss_solve_typed(
         iszero(det) && throw(LinearAlgebra.SingularException(2))
         num1 = poly_sub(bareiss_product(b1, a22, 1, 2), bareiss_product(a12, b2, 1, 2))
         num2 = poly_sub(bareiss_product(a11, b2, 1, 2), bareiss_product(b1, a21, 1, 2))
-        solution[1] = _readout_entry(num1, det, atoms)
-        solution[2] = _readout_entry(num2, det, atoms)
-        return solution
+        return _readout_block!(solution, SparsePoly{C}[num1, num2], det, atoms)
     end
 
-    bareiss_jordan!(augmented)
-    for row in 1:n
-        solution[row] = _readout_entry(augmented[row, n + 1], augmented[row, row], atoms)
-    end
-    return solution
+    det = bareiss_jordan!(augmented)
+    return _readout_block!(solution, @view(augmented[:, n + 1]), det, atoms)
 end
 
 """
 Bring the augmented matrix `[A | b]` to diagonal form in place by fraction-free
-Gauss–Jordan elimination.
+Gauss–Jordan elimination, returning the common determinant `det(A)`.
 
-Afterwards every diagonal entry is `det(A)` and the last column holds `det(A) * x`. Each step
-divides by the previous pivot, which Sylvester's identity guarantees to be exact, so the
-entries stay polynomials. Row `pivot_index` is only read during its step, so the update runs
-in place without a copy.
+Columns `1:pivot_index` are never read after step `pivot_index`, so only columns
+`(pivot_index + 1):(n + 1)` are updated. At completion the last column holds `det(A) * x`
+and the final pivot is `det(A)`. Each step divides by the previous pivot, which Sylvester's
+identity guarantees to be exact, so the entries stay polynomials.
 """
 function bareiss_jordan!(augmented::Matrix{SparsePoly{C}}) where {C<:Integer}
     n = size(augmented, 1)
+    ncols = size(augmented, 2)
     m = augmented[1, 1].nvars
     previous_pivot = poly_const(C, m, one(C))
-    zero_p = poly_zero(C, m)
     for pivot_index in 1:n
         pivot_row = bareiss_pivot_row(augmented, pivot_index)
         iszero(augmented[pivot_row, pivot_index]) &&
             throw(LinearAlgebra.SingularException(pivot_index))
         if pivot_row != pivot_index
-            for column in axes(augmented, 2)
+            for column in pivot_index:ncols
                 augmented[pivot_index, column], augmented[pivot_row, column] = augmented[
                     pivot_row, column
                 ],
@@ -974,8 +1504,7 @@ function bareiss_jordan!(augmented::Matrix{SparsePoly{C}}) where {C<:Integer}
             row == pivot_index && continue
             factor = augmented[row, pivot_index]
             factor_is_zero = iszero(factor)
-            for column in axes(augmented, 2)
-                column == pivot_index && continue
+            for column in (pivot_index + 1):ncols
                 lhs = bareiss_product(pivot, augmented[row, column], pivot_index, n)
                 numerator = if factor_is_zero
                     lhs
@@ -996,11 +1525,10 @@ function bareiss_jordan!(augmented::Matrix{SparsePoly{C}}) where {C<:Integer}
                 )
                 augmented[row, column] = entry
             end
-            augmented[row, pivot_index] = zero_p
         end
         previous_pivot = pivot
     end
-    return augmented
+    return previous_pivot
 end
 
 """
