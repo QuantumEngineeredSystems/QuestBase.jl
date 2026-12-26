@@ -189,7 +189,7 @@ end
 end
 
 "Return true if `x` is a plain symbol or non-power function call that can be placed directly into a `SymbolicUtils.Mul` power dictionary."
-function _is_plain_atom(x::SymbolicNode)::Bool
+function is_plain_atom(x::SymbolicNode)::Bool
     return @match x begin
         BSImpl.Sym(;) => true
         BSImpl.Term(; f) => f !== (^)
@@ -200,6 +200,16 @@ end
 "The number `value` in the narrowest type that holds it, as SymbolicUtils stores constants."
 number_value(value::Real) = value
 number_value(value::Rational) = isone(denominator(value)) ? numerator(value) : value
+
+"Build a `SymbolicUtils.ACDict` from parallel `(keyhashes, keys, vals)` arrays, sorting in-place if needed."
+function build_sorted_acdict!(
+    kh::Vector{UInt}, ks::Vector{SymbolicNode}, vs::Vector{Number}
+)
+    if length(kh) > 1 && !issorted(kh)
+        _sort_vecdict_arrays!(kh, ks, vs)
+    end
+    return SymbolicUtils.ACDict{NUM_VARTYPE}(kh, ks, vs)
+end
 
 "In-place sort of parallel `(keyhashes, keys, vals)` arrays by ascending `keyhashes`."
 function _sort_vecdict_arrays!(
@@ -333,7 +343,7 @@ has_zero_imaginary(value::Real) = false
 "The real part of `value` as a symbolic constant."
 real_constant(value::Number) = Const{NUM_VARTYPE}(real(value))
 
-const Subtype = Union{Num,Equation,BasicSymbolic}
+const _SymbolicSubtype = Union{Num,Equation,BasicSymbolic}
 
 function deep_substitute(e::BasicSymbolic, unwrap_rules::Dict)
     return SymbolicUtils.substitute(e, unwrap_rules; filterer=_ -> true)
@@ -356,7 +366,7 @@ function _unwrap_rules_dict(rules::Dict)
 end
 
 function _substitute_all_prepared(
-    x::Subtype, rules::Dict, unwrap_rules::Dict, include_derivatives::Bool
+    x::_SymbolicSubtype, rules::Dict, unwrap_rules::Dict, include_derivatives::Bool
 )
     result = deep_substitute(x, unwrap_rules)
     if include_derivatives
@@ -372,15 +382,15 @@ Perform substitutions in `rules` on `x`.
 `include_derivatives=true` also substitutes inside derivative arguments using
 `Symbolics.substitute_in_deriv`.
 """
-function substitute_all(x::Subtype, rules::Dict; include_derivatives=true)
+function substitute_all(x::_SymbolicSubtype, rules::Dict; include_derivatives=true)
     isempty(rules) && return x
     unwrap_rules = _unwrap_rules_dict(rules)
     return _substitute_all_prepared(x, rules, unwrap_rules, include_derivatives)
 end
 
-const Collections = Union{Dict,Pair,Vector,OrderedDict}
+const _RuleCollection = Union{Dict,Pair,Vector,OrderedDict}
 function substitute_all(
-    v::AbstractArray{<:Subtype}, rules::Collections; include_derivatives=true
+    v::AbstractArray{<:_SymbolicSubtype}, rules::_RuleCollection; include_derivatives=true
 )
     rules_dict = rules isa Dict ? rules : Dict(rules)
     isempty(rules_dict) && return copy(v)
@@ -391,10 +401,12 @@ function substitute_all(
     ]
 end
 substitute_all(v::AbstractArray, rules) = [substitute_all(x, rules) for x in v]
-function substitute_all(x::Subtype, rules::Collections; include_derivatives=true)
+function substitute_all(
+    x::_SymbolicSubtype, rules::_RuleCollection; include_derivatives=true
+)
     return substitute_all(x, Dict(rules); include_derivatives)
 end
-function substitute_all(x::Complex{Num}, rules::Collections; include_derivatives=true)
+function substitute_all(x::Complex{Num}, rules::_RuleCollection; include_derivatives=true)
     rules_dict = rules isa Dict ? rules : Dict(rules)
     isempty(rules_dict) && return x
     unwrap_rules = _unwrap_rules_dict(rules_dict)
@@ -497,6 +509,7 @@ Return true if `needle` occurs as a subexpression of `haystack`.
 Structural, not `occursin(string(needle), string(haystack))`: pretty-printing costs a full
 render and normalises, reorders and elides.
 """
+occurs_in(needle::BasicSymbolic, haystack::BasicSymbolic) = occurs_within(needle, haystack)
 occurs_in(needle, haystack) = occurs_within(unwrap(needle), unwrap(haystack))
 
 function occurs_within(target, expr)
